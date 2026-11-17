@@ -1392,13 +1392,18 @@ logical, parameter :: FORCE_PREM_NEUTRAL_BUOYANCY = .false.
 ! transition-to-infinite and infinite regions
   logical, parameter :: ADD_TRINF = .true.
   integer, parameter :: NLAYER_TRINF = 10           ! default 10
+! control size of the trinf layer
+! size factor for infinite mesh with reference to hmin
+  double precision, parameter :: TRINF_HFAC = 1.4d0
 
 ! pole position for infinite element region
 ! center of the Earth
   double precision, dimension(NDIM), parameter :: POLE_INF = (/ 0.d0, 0.d0, 0.d0 /)
-! or
-!! center of the source or disturbance
-!!  double precision, dimension(NDIM), parameter :: POLE_INF = (/ -0.6334289d0, 0.4764568d0, 0.6045561d0 /)
+
+! GAMINF_INF controls the spacing between the infinite element geometric nodes
+! see Gharti et al (2018).
+  double precision, parameter :: GAMINF_INF = 2.d0
+
 
 ! degrees of freedoms
   integer, parameter :: NNDOFU   = 0 ! displacement components
@@ -1450,6 +1455,9 @@ logical, parameter :: FORCE_PREM_NEUTRAL_BUOYANCY = .false.
 ! If the following parameter is .true., contribution of the perturbed gravity is discarded in compute force routines
 ! (perturbed gravity is still computed from the density perturbation)
   logical, parameter :: DISCARD_GCONTRIB = .false.
+
+
+
 
 !!-----------------------------------------------------------
 !!

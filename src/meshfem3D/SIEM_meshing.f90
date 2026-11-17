@@ -39,12 +39,9 @@
 
   module SIEM_meshfem_par
 
-  use constants, only: NDIM,NGLLZ
+  use constants, only: NDIM,NGLLZ,TRINF_HFAC
 
   implicit none
-
-  ! size factor for infinite mesh with reference to hmin
-  double precision, parameter :: hfac = 1.4d0
 
   ! minimum vertical element size for all processes
   double precision :: hmin_glob
@@ -469,7 +466,7 @@
   endif
 
   ! apply size factor to vertical element size
-  hmin_glob = hfac * hmin_glob
+  hmin_glob = TRINF_HFAC * hmin_glob
 
   ! checks
   if (abs(hmin_glob) < TINYVAL) then
@@ -486,7 +483,7 @@
       print *,'ERROR: rank',myrank,' reference infinite radius smaller than the model!'
       print *,'  node          : ',i,xs(:,i,1)
       print *,'  r1/RINF       : ',r1,RINF
-      print *,'  hmin_glob/hfac: ',hmin_glob,hfac
+      print *,'  hmin_glob/TRINF_HFAC: ',hmin_glob,TRINF_HFAC
       stop 'Invalid infinite radius'
     endif
 
@@ -497,6 +494,15 @@
     endif
 
     gaminf = r1/(RINF-r1)
+
+    ! Check consistency with GAMMAINF 
+    if(gaminf /= GAMINF_INF)then 
+      write(*,*) "ERROR: GAMINF_INF is ", GAMINF_INF, " but computed", &
+                " value in SIEM_mesh_create_elements is ", gaminf
+      stop 'Error in SIEM_mesh_create_elements'
+    endif 
+
+
     invgaminf = (RINF-r1)/r1    !r1/(RINF-r1) use inverse instead for multiplication
 
     ! double check

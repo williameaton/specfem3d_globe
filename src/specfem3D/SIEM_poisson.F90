@@ -31,6 +31,7 @@ module siem_poisson
   use constants, only: CUSTOM_REAL,NDIM
   use constants, only: NGLLX,NGLLY,NGLLZ,NGLLCUBE
   use constants, only: NGLLX_INF,NGLLY_INF,NGLLZ_INF,NGLLCUBE_INF
+  use constants, only: POLE_INF,GAMINF_INF
 
   implicit none
 
@@ -196,6 +197,9 @@ contains
   real(kind=kdble) :: shape_infinite(nipinf,nginf),dshape_infinite(NDIM,nipinf,nginf)
   real(kind=kdble),dimension(:,:), allocatable :: lagrange_gl
   real(kind=kdble),dimension(:,:,:), allocatable :: dlagrange_gl
+  ! for safety check
+  double precision :: dxchk(NDIM),rchk
+
 
   ! allocates local arrays to avoid error about exceeding stack size limit
   allocate(lagrange_gl(nipinf,NGLLCUBE), &
@@ -203,20 +207,14 @@ contains
   lagrange_gl(:,:) = 0.0_kdble
   dlagrange_gl(:,:,:) = 0.0_kdble
 
-  ! ainf is irrevelant for the time being
-  ! nd,ainf,gaminf can be removed from argument list
-  gaminf = 1.0002_kdble !1.99_kdble
-
-  x0 = (/ -0.6334289, 0.4764568, 0.6045561 /)!zero ! center of the Earth
+  ! Gamma factor and pole coordinates
+  gaminf = real(GAMINF_INF, kind=kdble)
+  x0(:)  = real(POLE_INF(:), kind=CUSTOM_REAL)
 
   ! GLL-Radau quadrature
   call shape_function_infiniteGLHEX8ZW_GLLR(NDIM,NGLLX,NGLLY,NGLLZ,NGLLCUBE,nipinf, &
                                             iface,shape_infinite,dshape_infinite,lagrange_gl,dlagrange_gl,GLw)
-  !! Gauss quadrature
-  !call shape_function_infiniteGLHEX8ZW_GQ(NDIM,NGLLX,NGLLY,NGLLZ,NGLLCUBE,nipx,nipinf, &
-  !                                        iface,shape_infinite,dshape_infinite,lagrange_gl,dlagrange_gl,GLw)
-
-  !dnx = NGLLX-1; dny = NGLLY-1; dnz = NGLLZ-2
+ 
 
   storekmat(:,:,:) = zero
   dprecon(:) = zero
@@ -240,6 +238,29 @@ contains
     coordinf(6,:) = x0 + real(gaminf*(coordinf(2,:)-x0),kind=CUSTOM_REAL)
     coordinf(7,:) = x0 + real(gaminf*(coordinf(3,:)-x0),kind=CUSTOM_REAL)
     coordinf(8,:) = x0 + real(gaminf*(coordinf(4,:)-x0),kind=CUSTOM_REAL)
+
+    ! Safety check on the mesher's geometry
+    ! By default we use gamma_inf = 2 which puts x1 at the inner face
+    ! of the inf element (co-located with GLL from the trinf/sem layer)
+    ! and this should be at xi = -1 
+    ! control nodes are at x0 and at x2 = x0 and x0 + gaminf*(x1 - x0)
+    ! and then x1 should be half way between these in this case
+    if (GAMINF_INF /= 2.0d0)then 
+      stop "ERROR: in poisson_stiffnessINF -- GAMINF_INF only = 2 for now"
+    endif 
+    do i = 1,4
+      dxchk(:) = 0.5d0 * (dble(x0(:)) + dble(coordinf(i+4,:))) - dble(coordinf(i,:))
+      rchk = sqrt(sum(dble(coordinf(i,:))**2))
+      if (rchk > 0.d0 .and. sqrt(sum(dxchk*dxchk)) > 1.d-6 * rchk) then
+        print *,'ERROR: infinite element geometry disagrees with the mesh'
+        print *,'  element / corner      : ',i_elmt,i
+        print *,'  inner face from mesh  : ',coordinf(i,:)
+        print *,'  xi = -1 from the map  : ',real(0.5d0*(dble(x0(:))+dble(coordinf(i+4,:))))
+        print *,'  POLE_INF / GAMINF_INF : ',POLE_INF(:),GAMINF_INF
+        stop 'Inconsistent infinite elements in poisson_stiffnessINF'
+      endif
+    enddo
+
 
     ! Point X0 (Pole)
     coordinf(1,:) = x0; coordinf(2,:) = x0
@@ -383,9 +404,6 @@ contains
   ! GLL-Radau quadrature
   integer,parameter :: nipinf = NGLLCUBE_INF,nipx = NGLLX_INF !NGLLX_INF = NGLLY_INF = NGLLZ_INF
 
-  !! Gauss quadrature
-  !integer,parameter :: nipinf=8,nipx=8
-
   integer :: i,k,i_elmt
   integer :: egdof(NGLLCUBE_INF),ignod(NGNOD_INF) !dnx,dny,dnz,
   real(kind=CUSTOM_REAL),parameter :: one=1.0_CUSTOM_REAL,zero=0.0_CUSTOM_REAL
@@ -399,21 +417,18 @@ contains
   real(kind=kdble) :: shape_infinite(nipinf,nginf),dshape_infinite(NDIM,nipinf,nginf)
   real(kind=kdble) :: lagrange_gl(nipinf,NGLLCUBE_INF),dlagrange_gl(NDIM,nipinf,NGLLCUBE_INF)
 
-  ! ainf is irrevelant for the time being
-  ! nd,ainf,gaminf can be removed from argument list
-  gaminf = 1.0002_kdble !1.99_kdble
+  ! Safety check 
+  double precision :: dxchk(NDIM),rchk
 
-  x0 = (/ -0.6334289, 0.4764568, 0.6045561 /)!zero ! center of the Earth
+  ! gamma and pole location 
+  gaminf = real(GAMINF_INF, kind=kdble)
+  x0(:) = real(POLE_INF(:), kind=CUSTOM_REAL)
 
   ! GLL-Radau quadrature
   call shape_function_infiniteGLHEX8ZW_GLLR(NDIM,NGLLX_INF,NGLLY_INF,NGLLZ_INF,NGLLCUBE_INF,nipinf, &
                                             iface,shape_infinite,dshape_infinite,lagrange_gl,dlagrange_gl,GLw)
-  !! Gauss quadrature
-  !call shape_function_infiniteGLHEX8ZW_GQ(NDIM,NGLLX,NGLLY,NGLLZ,NGLLCUBE,nipx,nipinf, &
-  !                                        iface,shape_infinite,dshape_infinite,lagrange_gl,dlagrange_gl,GLw)
-
-  !dnx = NGLLX-1; dny = NGLLY-1; dnz = NGLLZ-2
-
+  
+  ! Initialise 
   storekmat(:,:,:) = zero
   dprecon(:) = zero
 
@@ -438,6 +453,29 @@ contains
     coordinf(8,:) = x0 + real(gaminf*(coordinf(4,:)-x0),kind=CUSTOM_REAL)
 
     ! Point X0 (Pole)
+
+    ! Safety check on the mesher's geometry
+    ! By default we use gamma_inf = 2 which puts x1 at the inner face
+    ! of the inf element (co-located with GLL from the trinf/sem layer)
+    ! and this should be at xi = -1 
+    ! control nodes are at x0 and at x2 = x0 and x0 + gaminf*(x1 - x0)
+    ! and then x1 should be half way between these in this case
+    if (GAMINF_INF /= 2.0d0)then 
+      stop "ERROR: in poisson_stiffnessINF -- GAMINF_INF only = 2 for now"
+    endif 
+    do i = 1,4
+      dxchk(:) = 0.5d0 * (dble(x0(:)) + dble(coordinf(i+4,:))) - dble(coordinf(i,:))
+      rchk = sqrt(sum(dble(coordinf(i,:))**2))
+      if (rchk > 0.d0 .and. sqrt(sum(dxchk*dxchk)) > 1.d-6 * rchk) then
+        print *,'ERROR: infinite element geometry disagrees with the mesh'
+        print *,'  element / corner      : ',i_elmt,i
+        print *,'  inner face from mesh  : ',coordinf(i,:)
+        print *,'  xi = -1 from the map  : ',real(0.5d0*(dble(x0(:))+dble(coordinf(i+4,:))))
+        print *,'  POLE_INF / GAMINF_INF : ',POLE_INF(:),GAMINF_INF
+        stop 'Inconsistent infinite elements in poisson_stiffnessINF'
+      endif
+    enddo
+
     coordinf(1,:) = x0; coordinf(2,:) = x0
     coordinf(3,:) = x0; coordinf(4,:) = x0
 
