@@ -1016,7 +1016,7 @@
   write(spm,*) i_proc
 
   ! file output
-  fname = 'DATABASES_MPI/gibool_proc'//trim(adjustl(spm))
+  fname = trim(LOCAL_PATH)//'/gibool_proc'//trim(adjustl(spm))
   open(10,file=fname,action='write',status='replace')
 
   write(10,*) NGLOB_INNER_CORE
@@ -1320,7 +1320,7 @@
 
   ! file output
   ! (needed for PETSc Level-2 solver setup)
-  fname='DATABASES_MPI/gdof_proc'//trim(adjustl(spm))
+  fname=trim(LOCAL_PATH)//'/gdof_proc'//trim(adjustl(spm))
   open(10,file=fname,action='write',status='replace')
 
   write(10,*) NGLOB_INNER_CORE
@@ -2100,7 +2100,7 @@
 
   ! file output
   ! (needed for PETSc Level-1 solver setup)
-  fname='DATABASES_MPI/gdof1_proc'//trim(adjustl(spm))
+  fname=trim(LOCAL_PATH)//'/gdof1_proc'//trim(adjustl(spm))
   open(10,file=fname,action='write',status='replace')
   write(10,*)nnode_ic1
   write(10,*)gdf_ic1
