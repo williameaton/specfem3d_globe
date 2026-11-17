@@ -140,6 +140,9 @@
 ! average density in the full Earth to normalize equation
   double precision, parameter :: EARTH_RHOAV = 5514.3d0
 
+! Modify PREM to be neutrally stratified in Outer Core: 
+! Following Chaljub & Valette (2003)
+logical, parameter :: FORCE_PREM_NEUTRAL_BUOYANCY = .false.
 !!-----------------------------------------------------------
 !!
 !! for topography/bathymetry model
@@ -993,7 +996,7 @@
 
 !! attenuation
 ! number of standard linear solids for attenuation
-  integer, parameter :: N_SLS = 3
+  integer, parameter :: N_SLS = 5
 
 ! computation of standard linear solids in meshfem3D
 ! ATTENUATION_COMP_RESOLUTION: Number of Digits after decimal
@@ -1439,7 +1442,7 @@
 !!-----------------------------------------------------------
 
 ! maximum number of iteration for conjugate gradient solver
-  integer, parameter :: ISOLVER_BUILTIN = 0, ISOLVER_PETSC = 1
+  integer, parameter :: ISOLVER_BUILTIN = 0, ISOLVER_PETSC = 1, ISOLVER_HYPERBOLIC = 2
 
 ! Level-2 solver
   logical, parameter :: USE_POISSON_SOLVER_5GLL = .false.
