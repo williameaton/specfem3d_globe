@@ -28,18 +28,26 @@
 
   subroutine SIEM_solve_poisson()
 
-  use specfem_par, only: SIMULATION_TYPE
+  use specfem_par, only: SIMULATION_TYPE, POISSON_SOLVER
+  use constants, only: ISOLVER_HYPERBOLIC
+  use siem_hyperbolic, only: hyperbolic_solve
 
   implicit none
+  
+  if (POISSON_SOLVER == ISOLVER_HYPERBOLIC) then
+    ! only forward for now
+      call hyperbolic_solve()
+  else 
+    ! explicit solver 
+    ! forward wavefield
+    call solve_poisson_equation()
 
-  ! forward wavefield
-  call solve_poisson_equation()
-
-  ! backward/reconstructed wavefield
-  if (SIMULATION_TYPE == 3) then
-    call solve_poisson_equation_backward()
-  endif
-
+    ! backward/reconstructed wavefield
+    if (SIMULATION_TYPE == 3) then
+      call solve_poisson_equation_backward()
+    endif
+  endif 
+  return 
   end subroutine SIEM_solve_poisson
 
 !

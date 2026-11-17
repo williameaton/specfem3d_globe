@@ -37,6 +37,7 @@
                                petsc_set_matrix1,petsc_set_matrix, &
                                petsc_zero_initialguess1,petsc_zero_backwards_initialguess1
 
+  use siem_hyperbolic, only: hyperbolic_prepare                               
   implicit none
   integer :: ier
 
@@ -78,12 +79,20 @@
     endif
   endif
 
+  if(POISSON_SOLVER == ISOLVER_HYPERBOLIC)then 
+    ! prepare hyperbolic solver 
+    call hyperbolic_prepare()
+  endif 
+
+
   ! compute background gravity by using spectral-infinite-element method
   ! Note that the background gravity is already computed by using semi-analytical
   ! method in make_gravity.f90
   ! compute background gravitational field only once
   ! WARNING: We have not currently using this for the time marching.
-  if (NUMBER_OF_THIS_RUN == 1) call SIEM_compute_background_gravity()
+  if (NUMBER_OF_THIS_RUN == 1 .and. POISSON_SOLVER /= ISOLVER_HYPERBOLIC) then 
+    call SIEM_compute_background_gravity()
+  endif 
 
   ! initialize for dynamic solver
   pgrav1(:) = 0.0_CUSTOM_REAL
@@ -93,7 +102,6 @@
   ! background gravity we will get very absurd values in timestepping solutions
   if (POISSON_SOLVER == ISOLVER_PETSC) then
     call petsc_zero_initialguess1()
-
     if (SIMULATION_TYPE == 3) then
       call petsc_zero_backwards_initialguess1()
     endif

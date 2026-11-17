@@ -64,6 +64,8 @@
       endif
     else if (POISSON_SOLVER == ISOLVER_PETSC) then
       write(IMAIN,*) "  Poisson solver: PETSc"
+    else if(POISSON_SOLVER == ISOLVER_HYPERBOLIC) then 
+      write(IMAIN,*) "  Poisson solver: Hyperbolic"    
     else
       write(IMAIN,*) "  Poisson solver: unknown"
       call exit_MPI(myrank,'Error Poisson solver invalid, POISSON_SOLVER must be 0 or 1')
@@ -73,6 +75,7 @@
     else
       write(IMAIN,*) "  using Level-1 solver"
     endif
+
     write(IMAIN,*)
     call flush_IMAIN()
   endif
@@ -1167,7 +1170,7 @@
 
   ! read global degrees of freedoms from DATABASE files (created by running xgindex3D)
   write(spm,*) myrank
-  fname='DATABASES_MPI/gdof1_proc'//trim(adjustl(spm))
+  fname=trim(LOCAL_PATH)//'/gdof1_proc'//trim(adjustl(spm))
 
   open(IIN,file=trim(fname),action='read',status='old',iostat=ier)
   if (ier /= 0 ) then
@@ -1417,7 +1420,7 @@
     ! read global degrees of freedoms from DATABASE files
     ! inner core
     write(spm,*) myrank
-    fname='DATABASES_MPI/gdof_proc'//trim(adjustl(spm))
+    fname=trim(LOCAL_PATH)//'/gdof_proc'//trim(adjustl(spm))
 
     open(IIN,file=trim(fname),action='read',status='old',iostat=ier)
     if (ier /= 0 ) then
