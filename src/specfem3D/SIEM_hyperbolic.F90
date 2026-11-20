@@ -63,6 +63,15 @@ module siem_hyperbolic
 
   real(kind=CUSTOM_REAL), dimension(:), allocatable :: pgrav1_vel, pgrav1_acc
 
+  ! store old RHS for ramping: 
+  real(kind=CUSTOM_REAL), dimension(:), allocatable :: stored_RHS1
+
+
+  ! Timestepping stuff: 
+  integer                :: nhypiters   ! number of sub-iterations
+  real(kind=CUSTOM_REAL) :: hyp_dt       ! dt 
+  real(kind=CUSTOM_REAL) :: hyp_half_dt  ! dt/2
+  real(kind=CUSTOM_REAL) :: hyp_half_dt2 ! dt^2 / 2
 
 contains 
 
@@ -75,7 +84,7 @@ subroutine hyperbolic_prepare()
     ! local params: 
     integer :: ier
 
-    real(kind=CUSTOM_REAL) :: dt_stable, dx_max, chi, cg
+    real(kind=CUSTOM_REAL) :: dx_max, chi, cg
 
     ! Hyperbolic form is damped/attenuating so we will need a 
     ! Komatitsch 2016 style treatment if doing adjoint simulations
@@ -99,13 +108,30 @@ subroutine hyperbolic_prepare()
     pgrav1_vel  = 0.0_CUSTOM_REAL
     pgrav1_acc  = 0.0_CUSTOM_REAL
 
+    ! Initialise the old load (RHS) 
+    allocate(stored_RHS1(0:neq1), stat=ier)
+      if (ier /= 0)then
+       stop 'Error allocating stored_RHS1 in hyperbolic_prepare' 
+    endif 
+    stored_RHS1 = 0.0_CUSTOM_REAL
+
+
     ! Determine the hyperbolic material parameters:
     ! cg  = velocity of the pgrav waves
     ! chi = gravity damping factor 
     ! Compute stable timestep 
     cg  = 1.0d0 
     chi = 5.0d0
-    dt_stable = HYPERBOLIC_CFL * dx_max / cg 
+    hyp_dt = HYPERBOLIC_CFL * dx_max / cg 
+
+    hyp_half_dt = hyp_dt / 2.0_CUSTOM_REAL
+    hyp_half_dt2 = hyp_dt * hyp_half_dt
+
+    ! nhypiters might not exactly hit the DT 
+    ! once we have nhypiters we should recalc
+    ! the hyp_dt so it lines up exactly 
+    nhypiters = DT/hyp_dt ! closest integer
+    hyp_dt = DT/nhypiters ! fix to match elastic timestep
 
     ! Construct mass/attenuation matrices
     call construct_hyp_mass_attenuation_matrices()
@@ -265,8 +291,6 @@ end
 
 
 
-
-
 subroutine regional_hyp_mass_att(iregion, nelem, ngll, nglob, reg_minv, & 
           ibool_reg, inode_elmt1, xcoords, ycoords, zcoords, nnode1)
   ! Creates the regional mass matrix
@@ -362,8 +386,6 @@ subroutine regional_hyp_mass_att(iregion, nelem, ngll, nglob, reg_minv, &
 end subroutine
 
 
-
-
 subroutine allocate_mass_matrices()
   ! allocates relevant arrays for mass matrices 
   implicit none 
@@ -407,6 +429,55 @@ end subroutine
 
 
 subroutine hyperbolic_solve()
+  ! Solve the damped gravity hyperbolic equation of N timesteps within
+  ! this single elastic timestep 
+  use siem_poisson, only: compute_poisson_load3
+  use specfem_par_full_gravity, only: gravload1
+  implicit none 
+
+  real(kind=CUSTOM_REAL) :: real_nhypiters, iter_frac
+  integer :: iter 
+  ! ------------- DETERMINE THE RHS -------------
+  ! The RHS is a function of the displacement. We know it at the current
+  ! timestep and have already calculated (from the elastic predictor step)
+  ! the displacement at the new timestep. So now we want to 
+  ! ramp between these two values over the nhyp iterations (that is, at
+  ! iter = 1 we have the RHS from s(t) and by nhypiters we have the RHS
+  ! due to s(t+dt)
+  call compute_poisson_load3()
+
+
+  real_nhypiters = real(nhypiters, kind=CUSTOM_REAL)
+
+  do iter = 1, nhypiters 
+
+    iter_frac = real(iter, kind=CUSTOM_REAL)/real_nhypiters
+
+    ! Predictor step for displacement
+    pgrav = pgrav + pgrav1_vel * hyp_dt + pgrav1_acc * hyp_half_dt2
+
+    ! Reuse vel array for predictor vel since we just add dt/2 acc
+    pgrav1_vel = pgrav1_vel + hyp_half_dt
+
+    ! Calculation of acceleration
+    ! Current RHS is combo of old and new load depending on timestep
+    ! force = iter_frac*gravload1 + (1.0d0 * stored_RHS1)
+
+    !pgrav1_acc = 
+
+    ! corrector step: 
+    pgrav1_vel = pgrav1_vel + hyp_half_dt * pgrav1_acc
+
+
+    ! Enfore BC: phi(r=infty) = 0 (and derivs)
+    pgrav1(0)      = 0.0_CUSTOM_REAL
+    pgrav1_vel(0)  = 0.0_CUSTOM_REAL
+    pgrav1_acc(0)  = 0.0_CUSTOM_REAL
+  enddo
+
+  ! Store the load for the next time: 
+  stored_RHS1(:) = gravload1(:)
+
   
 end subroutine 
 
