@@ -27,25 +27,390 @@
 
 module siem_hyperbolic
 
+  use constants, only: myrank, CUSTOM_REAL, NDIM, GAUSSALPHA, GAUSSBETA, &
+                       ADD_TRINF, IMAIN, HYPERBOLIC_CFL
+
+  use constants, only: NGLLX,NGLLY,NGLLZ,NGLLCUBE ! SEM elmts
+  use constants, only: NGLLX_INF,NGLLY_INF, &     ! Inf elmts
+                       NGLLZ_INF,NGLLCUBE_INF
+
+
+  use specfem_par
+  use specfem_par_crustmantle
+  use specfem_par_innercore
+  use specfem_par_outercore
+  use specfem_par_trinfinite
+  use specfem_par_full_gravity
 
   implicit none 
-
 
   ! Public routines used in following: 
   public :: hyperbolic_prepare    ! siem_prepare_iteration
   public :: hyperbolic_solve      ! siem_solve
 
+  ! Regional mass/attenuation matrices 
+  ! allocated only for assembly of global, then deallocate 
+  real(kind=CUSTOM_REAL), dimension(:), allocatable :: mass_ic, & 
+                                        mass_oc, mass_cm, mass_trinf
+
+
+  ! Global inverse mass matrix (dont need M only M^{-1})
+  real(kind=CUSTOM_REAL), dimension(:), allocatable :: hyp_minv1
+  logical, dimension(:), allocatable :: is_finite_node
+
+  real(kind=CUSTOM_REAL), dimension(:), allocatable :: hyp_minv_ic, & 
+                                hyp_minv_oc, hyp_minv_cm, hyp_minv_trinf
+
+  real(kind=CUSTOM_REAL), dimension(:), allocatable :: pgrav1_vel, pgrav1_acc
+
 
 contains 
 
-
 subroutine hyperbolic_prepare()
     ! Prepare the hyperbolic SIEM routine
+    use specfem_par, only: SIMULATION_TYPE
+
+    implicit none 
+
+    ! local params: 
+    integer :: ier
+
+    real(kind=CUSTOM_REAL) :: dt_stable, dx_max, chi, cg
+
+    ! Hyperbolic form is damped/attenuating so we will need a 
+    ! Komatitsch 2016 style treatment if doing adjoint simulations
+    ! for now -- dont allow this. 
+    if (SIMULATION_TYPE == 3) then 
+      call exit_MPI(myrank,'POISSON_SOLVER = 2 (hyperbolic) does not support SIMULATION_TYPE = 3 yet')
+    endif 
+
+    ! user output
+    if (myrank == 0) then
+      write(IMAIN,*) '    initializing HYPERBOLIC solver'
+      call flush_IMAIN()
+    endif
+
+    ! As well as pgrav1 we will need its two time derivatives: 
+    ! allocate and initialise
+    allocate(pgrav1_vel(0:neq1), pgrav1_acc(0:neq1),stat=ier)
+    if (ier /= 0)then
+       stop 'Error allocating hyperbolic solver arrays pgrav1_vel/pgrav1_acc'
+    endif 
+    pgrav1_vel  = 0.0_CUSTOM_REAL
+    pgrav1_acc  = 0.0_CUSTOM_REAL
+
+    ! Determine the hyperbolic material parameters:
+    ! cg  = velocity of the pgrav waves
+    ! chi = gravity damping factor 
+    ! Compute stable timestep 
+    cg  = 1.0d0 
+    chi = 5.0d0
+    dt_stable = HYPERBOLIC_CFL * dx_max / cg 
+
+    ! Construct mass/attenuation matrices
+    call construct_hyp_mass_attenuation_matrices()
 end subroutine 
+
+
+
+subroutine construct_hyp_mass_attenuation_matrices()
+  ! Creates the mass and attenuation matrices
+  ! for the hyperbolic SIEM system for all regions of domain
+
+  use constants, only: IREGION_INNER_CORE, IREGION_OUTER_CORE, & 
+                       IREGION_CRUST_MANTLE, IREGION_TRINFINITE
+  
+  implicit none 
+  integer :: i 
+  real(kind=CUSTOM_REAL) :: infinite_mass
+
+  ! Allocate relevant arrays
+  call allocate_mass_matrices()
+
+  ! ------------  Build mass for each region: ------------
+  ! For each finite region, assemble the mass/attenuation matrices
+  ! These are regional and would require assembly to a global array
+  ! (inc MPI comms at slice boundaries)
+  ! -- inner core 
+  call regional_hyp_mass_att(IREGION_INNER_CORE, NSPEC_INNER_CORE, NGLLCUBE, & 
+                             NGLOB_INNER_CORE, hyp_minv_ic,                  & 
+                             ibool_inner_core, inode_elmt_ic1,               & 
+                             xstore_inner_core, ystore_inner_core,           &
+                             zstore_inner_core, nnode_ic1)
+
+  ! -- outer core 
+  call regional_hyp_mass_att(IREGION_OUTER_CORE, NSPEC_OUTER_CORE, NGLLCUBE, & 
+                             NGLOB_OUTER_CORE, hyp_minv_oc,                  & 
+                             ibool_outer_core, inode_elmt_oc1,               & 
+                             xstore_outer_core, ystore_outer_core,           &
+                             zstore_outer_core, nnode_oc1)
+  ! -- crust mantle
+  call regional_hyp_mass_att(IREGION_CRUST_MANTLE, NSPEC_CRUST_MANTLE, NGLLCUBE, & 
+                             NGLOB_CRUST_MANTLE, hyp_minv_cm,                    & 
+                             ibool_crust_mantle, inode_elmt_cm1,                 & 
+                             xstore_crust_mantle, ystore_crust_mantle,           &
+                             zstore_crust_mantle, nnode_cm1)
+  ! -- trinf
+  if(ADD_TRINF)then 
+    call regional_hyp_mass_att(IREGION_TRINFINITE, NSPEC_TRINFINITE, NGLLCUBE,  & 
+                               NGLOB_TRINFINITE, hyp_minv_trinf,              & 
+                               ibool_trinfinite, inode_elmt_trinf1,        & 
+                               xstore_trinfinite, ystore_trinfinite,            &
+                               zstore_trinfinite, nnode_trinf1)
+  endif 
+
+  ! ------------  Assemble mass over the MPI slices: ------------
+  ! -- inner core
+  call assemble_MPI_scalar(NPROCTOT_VAL, nnode_ic1, &
+                          hyp_minv_ic, &
+                          num_interfaces_inner_core1, max_nibool_interfaces_inner_core1, &
+                          nibool_interfaces_inner_core1, ibool_interfaces_inner_core1, &
+                          my_neighbors_inner_core1)
+
+  ! -- outer core
+  call assemble_MPI_scalar(NPROCTOT_VAL, nnode_oc1, &
+                          hyp_minv_oc, &
+                          num_interfaces_outer_core1, max_nibool_interfaces_outer_core1, &
+                          nibool_interfaces_outer_core1, ibool_interfaces_outer_core1, &
+                          my_neighbors_outer_core1)
+
+  ! -- crust mantle
+  call assemble_MPI_scalar(NPROCTOT_VAL, nnode_cm1, &
+                          hyp_minv_cm, &
+                          num_interfaces_crust_mantle1, max_nibool_interfaces_crust_mantle1, &
+                          nibool_interfaces_crust_mantle1, ibool_interfaces_crust_mantle1, &
+                          my_neighbors_crust_mantle1)
+  ! -- trinf layer 
+  if (ADD_TRINF) then
+    call assemble_MPI_scalar(NPROCTOT_VAL, nnode_trinf1, & 
+                             hyp_minv_trinf, num_interfaces_trinfinite1, & 
+                             max_nibool_interfaces_trinfinite1, &
+                             nibool_interfaces_trinfinite1, &
+                             ibool_interfaces_trinfinite1, &
+                             my_neighbors_trinfinite1)
+  endif 
+
+
+
+  ! ------------  Assemble global mass matrix : ------------
+  ! initialise 
+  hyp_minv1 = 0.0_CUSTOM_REAL
+  
+  ! Monitor which nodes are from these regions 
+  is_finite_node(:) = .false.
+
+  ! -- inner core contribution 
+  do i = 1, nnode_ic1
+    hyp_minv1(gdof_ic1(i)) = hyp_minv1(gdof_ic1(i)) + hyp_minv_ic(i)
+    is_finite_node(gdof_ic1(i)) = .true.
+  enddo 
+
+  ! -- outer core contribution 
+  do i = 1, nnode_oc1
+    hyp_minv1(gdof_oc1(i)) = hyp_minv1(gdof_oc1(i)) + hyp_minv_oc(i)
+    is_finite_node(gdof_oc1(i)) = .true.
+  enddo 
+
+  ! -- crust mantle contribution 
+  do i = 1, nnode_cm1
+    hyp_minv1(gdof_cm1(i)) = hyp_minv1(gdof_cm1(i)) + hyp_minv_cm(i)
+    is_finite_node(gdof_cm1(i)) = .true.
+  enddo 
+
+  ! -- trinf contribution 
+  if (ADD_TRINF)then 
+    do i = 1, nnode_trinf1
+      hyp_minv1(gdof_trinf1(i)) = hyp_minv1(gdof_trinf1(i)) + hyp_minv_trinf(i)
+      is_finite_node(gdof_trinf1(i)) = .true.
+    enddo 
+  endif 
+
+  ! --------- Infinite elements mass contribution ---------
+  ! The infinite elements need some kind of "mass" attached to them also
+  ! The issue here is that we have an integral of the form 
+  ! \sum_a \sum_b \int \mu \tilde{\phi}_a L_a \ddot{\phi}_b L_b dV
+  ! where the tilde is for a test function and ddot{phi} is the acc. of 
+  ! phi and L is the Lagrange poly. Becuase we force phi to be 0 at infty
+  ! this is essentially a sum over the GLLs excluding the GLLs for \xi = +1
+  ! meaning we can write the lagrangian as a finite polynomail of \xi
+  ! multiplied by (1 - \xi) and from the shape functions that define
+  ! the geometry xi \propto 1/r meaning the Lagrange are \propto 1/r
+  ! -- the jacobian dr/dxi \propto r^2 so in the end we get an integrand
+  ! that is a function of r^2 -- i.e. it blows up as r--> infty
+  ! I dont think this is an issue for the stiffness matrix since we take
+  ! gradients of the Lagrange polys. 
+  infinite_mass  = 2.0d0
+
+  ! --------- Compute global mass inverse ---------
+  do i = 1, neq1
+
+    if (.not.is_finite_node(i))then 
+      ! infinite element node 
+      hyp_minv1(i) = infinite_mass 
+    endif
+
+    if (hyp_minv1(i) <= 0.0_CUSTOM_REAL) then 
+      call exit_MPI(myrank,'Error: hyp_mass matrix has 0 mass (so infinite inverse)')
+    endif 
+
+    hyp_minv1(i) = 1.0_CUSTOM_REAL / hyp_minv1(i)
+  enddo
+
+  ! ------------------ Cleanup ------------------
+  call cleanup_local_massatt_arrays()
+
+  write(*,*)"Finished constructing hyperbolic mass on ", myrank
+end 
+
+
+
+
+
+
+subroutine regional_hyp_mass_att(iregion, nelem, ngll, nglob, reg_minv, & 
+          ibool_reg, inode_elmt1, xcoords, ycoords, zcoords, nnode1)
+  ! Creates the regional mass matrix
+  ! only mass_inv is only assembled globally
+
+  use constants, only: IFLAG_IN_FICTITIOUS_CUBE
+  use specfem_par_innercore, only: idoubling_inner_core
+  use siem_gll_library, only: NGNOD_INF, zwgljd, dshape_function_hex8, &
+                              gll_quadrature, kdble
+  use siem_math_library, only: determinant
+
+
+  implicit none 
+  integer, intent(in) :: iregion , nnode1    ! region of interest
+  integer, intent(in) :: nelem, ngll, nglob ! number of elements & gll pts 
+  integer, intent(in) :: ibool_reg(NGLLX,NGLLY,NGLLZ,NELEM)  ! ibool for region
+  integer, intent(in) :: inode_elmt1(NGLLCUBE_INF, NELEM)  ! ibool as (igll, elmt)
+  real(kind=CUSTOM_REAL), intent(in) :: xcoords(nglob), ycoords(nglob), zcoords(nglob)
+  real(kind=CUSTOM_REAL),intent(out) :: reg_minv(nnode1)
+
+
+  ! local params: 
+  integer :: igll, i_elmt
+  integer :: ignod(NGNOD_INF)
+  real(kind=CUSTOM_REAL) :: detjac
+  real(kind=CUSTOM_REAL) :: coord(NGNOD_INF, NDIM)
+  real(kind=CUSTOM_REAL) :: jac(NDIM, NDIM)
+  real(kind=kdble) :: xigll1(NGLLX_INF), etagll1(NGLLY_INF), zetagll1(NGLLZ_INF), & 
+                      wxgll1(NGLLX_INF),  wygll1(NGLLY_INF),   wzgll1(NGLLZ_INF)
+  real(kind=kdble) :: gll_weights(NGLLCUBE_INF), gll_points(NDIM, NGLLCUBE_INF)
+  real(kind=kdble) :: dshape_hex8(NDIM,NGNOD_INF,NGLLCUBE_INF)
+
+
+  real(kind=kdble) :: lagrange_gll(NGLLCUBE_INF,NGLLCUBE_INF)
+  real(kind=kdble) :: dlagrange_gll(NDIM,NGLLCUBE_INF,NGLLCUBE_INF)
+
+  reg_minv(:) = 0.0_CUSTOM_REAL
+
+  ! Get the lagrange in each direction at GLLs 
+  call zwgljd(xigll1,   wxgll1, NGLLX_INF, GAUSSALPHA, GAUSSBETA)
+  call zwgljd(etagll1,  wygll1, NGLLY_INF, GAUSSALPHA, GAUSSBETA)
+  call zwgljd(zetagll1, wzgll1, NGLLZ_INF, GAUSSALPHA, GAUSSBETA)
+
+  ! get derivatives of shape functions for 8-noded hex
+  call dshape_function_hex8(NDIM, NGNOD_INF, NGLLX_INF, NGLLY_INF, NGLLZ_INF, & 
+                            NGLLCUBE_INF, xigll1, etagll1, zetagll1, dshape_hex8)
+
+  ! compute gauss-lobatto-legendre quadrature information
+  call gll_quadrature(NDIM, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NGLLCUBE_INF, &
+   gll_points, gll_weights, lagrange_gll, dlagrange_gll)
+
+
+
+  ! Loop over elements: 
+  do i_elmt = 1, nelem 
+
+  ! skip the duplicated/fictional IC elements
+    if (iregion == IREGION_INNER_CORE) then
+      if (idoubling_inner_core(i_elmt) == IFLAG_IN_FICTITIOUS_CUBE) cycle
+    endif
+
+    ! Required for computing jacobian/att matrix
+    ! logic copied from poisson_stiffness
+    ignod(1) = ibool_reg(1,1,1,i_elmt)
+    ignod(2) = ibool_reg(NGLLX,1,1,i_elmt)
+    ignod(3) = ibool_reg(NGLLX,NGLLY,1,i_elmt)
+    ignod(4) = ibool_reg(1,NGLLY,1,i_elmt)
+    ! second-last corner nodes
+    ignod(5) = ibool_reg(1,1,NGLLZ,i_elmt)
+    ignod(6) = ibool_reg(NGLLX,1,NGLLZ,i_elmt)
+    ignod(7) = ibool_reg(NGLLX,NGLLY,NGLLZ,i_elmt)
+    ignod(8) = ibool_reg(1,NGLLY,NGLLZ,i_elmt)
+
+    ! Coordinates of corner nodes
+    coord(:,1) = xcoords(ignod(:))
+    coord(:,2) = ycoords(ignod(:))
+    coord(:,3) = zcoords(ignod(:))
+
+    do igll = 1, NGLLCUBE_INF
+
+      ! Compute jacobian for this gll point 
+      jac(:,:) = real(matmul(dshape_hex8(:,:,igll), coord), kind=CUSTOM_REAL)
+      detjac = determinant(jac)
+
+      ! Contribution to mass for this region 
+      reg_minv(inode_elmt1(igll, i_elmt)) =            & 
+              reg_minv(inode_elmt1(igll, i_elmt))     &
+            + (detjac * real(gll_weights(igll), kind=CUSTOM_REAL))
+
+    enddo ! ngll
+  enddo ! nelem 
+
+end subroutine
+
+
+
+
+subroutine allocate_mass_matrices()
+  ! allocates relevant arrays for mass matrices 
+  implicit none 
+  integer :: ier 
+
+  ! Allocate the mass matrices for finite regions
+  allocate(hyp_minv_ic(nnode_ic1), &
+           hyp_minv_oc(nnode_oc1), & 
+           hyp_minv_cm(nnode_cm1), &
+           hyp_minv1(0:neq1),      & ! global matrix (array) 
+           is_finite_node(0:neq1), & ! maps the inf nodes
+           stat=ier)
+
+  if (ier /= 0)then 
+     stop "Error alloc hypmass_finite arrays in allocate_mass_matrices "
+  endif 
+
+  ! Allocate mass for trinf layer if exists
+  if(ADD_TRINF) then 
+    allocate(hyp_minv_trinf(nnode_trinf1), stat=ier)
+    if (ier /= 0)then 
+      stop "Error alloc hyp_mass_trinf arrays in allocate_mass_matrices"
+    endif 
+  endif 
+end subroutine
+
+
+
+
+
+subroutine cleanup_local_massatt_arrays()
+  ! deallocates regional arrays no longer required
+    implicit none 
+    
+    deallocate(hyp_minv_ic, hyp_minv_oc, hyp_minv_cm)
+    if(ADD_TRINF)deallocate(hyp_minv_trinf)
+end subroutine
+
+
+
 
 
 subroutine hyperbolic_solve()
   
 end subroutine 
+
+
+
 
 end module siem_hyperbolic

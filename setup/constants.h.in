@@ -996,7 +996,7 @@ logical, parameter :: FORCE_PREM_NEUTRAL_BUOYANCY = .false.
 
 !! attenuation
 ! number of standard linear solids for attenuation
-  integer, parameter :: N_SLS = 5
+  integer, parameter :: N_SLS = 3
 
 ! computation of standard linear solids in meshfem3D
 ! ATTENUATION_COMP_RESOLUTION: Number of Digits after decimal
@@ -1403,6 +1403,11 @@ logical, parameter :: FORCE_PREM_NEUTRAL_BUOYANCY = .false.
 ! GAMINF_INF controls the spacing between the infinite element geometric nodes
 ! see Gharti et al (2018).
   double precision, parameter :: GAMINF_INF = 2.d0
+
+
+! Hyperbolic solver: 
+
+double precision, parameter :: HYPERBOLIC_CFL = 0.5d0 
 
 
 ! degrees of freedoms

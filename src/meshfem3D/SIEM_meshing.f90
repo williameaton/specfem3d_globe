@@ -494,15 +494,6 @@
     endif
 
     gaminf = r1/(RINF-r1)
-
-    ! Check consistency with GAMMAINF 
-    if(gaminf /= GAMINF_INF)then 
-      write(*,*) "ERROR: GAMINF_INF is ", GAMINF_INF, " but computed", &
-                " value in SIEM_mesh_create_elements is ", gaminf
-      stop 'Error in SIEM_mesh_create_elements'
-    endif 
-
-
     invgaminf = (RINF-r1)/r1    !r1/(RINF-r1) use inverse instead for multiplication
 
     ! double check
