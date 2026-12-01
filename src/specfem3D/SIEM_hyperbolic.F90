@@ -520,6 +520,9 @@ subroutine compute_Kphi()
 
   implicit none 
 
+  integer :: i_elmt
+  integer :: inode_inf(NGLLCUBE_INF), igdof_inf(NGLLCUBE_INF)
+
   ! For each region, we compute the stiffness * phi vectot 
   ! Inner core
   call compute_Kphi_region(NSPEC_INNER_CORE, nnode_ic1, gdof_ic1, inode_elmt_ic1, Kphi_ic, ibool_inner_core, & 
@@ -540,6 +543,13 @@ subroutine compute_Kphi()
 
   ! Infinite elements 
   ! Need to build the matrix and compute the action 
+  ! This is already built in the normal PETSC case so we can reuse it 
+  Kphi_inf(:) = zero
+  do i_elmt = 1, NSPEC_INFINITE
+    inode_inf(:) = inode_elmt_inf1(:,i_elmt)
+    igdof_inf(:) = gdof_inf1(inode_inf(:))
+    Kphi_inf(inode_inf(:)) = Kphi_inf(inode_inf(:)) + matmul(storekmat_infinite1(:,:,i_elmt), pgrav1(igdof_inf))
+  enddo
 
   
   ! Assemble the vector over regions but not over MPI procs 
