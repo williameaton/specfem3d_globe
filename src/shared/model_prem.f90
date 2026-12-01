@@ -113,7 +113,7 @@
   integer,intent(in) :: idoubling
 
   ! local parameters
-  double precision :: r, scaleval, gval, xicb, constval_ICB, g_oc, ratio
+  double precision :: r, scaleval
   double precision :: ROCEAN,RMIDDLE_CRUST,RMOHO,R80,R220,R400,R600,R670,R771,RTOPDDOUBLEPRIME,RCMB,RICB
 
 ! compute real physical radius in meters

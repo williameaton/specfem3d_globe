@@ -74,7 +74,8 @@ module siem_hyperbolic
   real(kind=CUSTOM_REAL) :: hyp_dt       ! dt 
   real(kind=CUSTOM_REAL) :: hyp_half_dt  ! dt/2
   real(kind=CUSTOM_REAL) :: hyp_half_dt2 ! dt^2 / 2
-  real(kind=CUSTOM_REAL) :: cg2 ! speed c_g squared
+  real(kind=CUSTOM_REAL) :: cg2          ! speed c_g squared
+  real(kind=CUSTOM_REAL) :: chi          ! damping factor
 
 contains 
 
@@ -87,7 +88,7 @@ subroutine hyperbolic_prepare()
     ! local params: 
     integer :: ier
 
-    real(kind=CUSTOM_REAL) :: dx_max, chi, cg
+    real(kind=CUSTOM_REAL) :: dx_max, cg
 
     ! Hyperbolic form is damped/attenuating so we will need a 
     ! Komatitsch 2016 style treatment if doing adjoint simulations
@@ -485,6 +486,16 @@ subroutine hyperbolic_solve()
     pgrav1_vel = pgrav1_vel + hyp_half_dt * pgrav1_acc
 
     ! Calculation of acceleration
+    ! Overall:  we have M acc + C vel + cg^2 K disp = cg^2 F
+    ! and we want acc = M^{-1} (cg^2 F - cg^2 K disp - C vel) 
+    !             acc = cg^2 M^{-1} (F - K disp) - M^{-1} C vel)
+    ! the M and C matrix have the same form because we are assuming they 
+    ! have constant mass/damping values µ and χ. 
+    !   M = µ ∫ ∂^2_t \phi \test dV  =  µ A \pgrav_acc
+    !   C = χ ∫ ∂_t \phi \test   dV  =  χ A \pgrav_vel
+    ! where A is the same matrix, hence we could 
+    !   acc = cg^2 M^{-1} (F - K disp) - χ/µ vel)
+    ! ------------------------------------------------------------------
     ! Current RHS is combo of old and new load depending on timestep
     ! force = iter_frac*gravload1 + (1.0d0-iter_frac) * stored_RHS1
     call compute_Kphi()
@@ -492,8 +503,8 @@ subroutine hyperbolic_solve()
     ! Compute the force (RHS)
     ! cg^2 x (F - Kphi ) -- store it in Kphi for ease of use 
     Kphi(:) = cg2 * ( ((1.0_CUSTOM_REAL - iter_frac) * stored_RHS1(:) + & 
-                        iter_frac * gravload1(:))               & 
-                     - Kphi(:) )
+                        iter_frac * gravload1(:))                       & 
+                      - Kphi(:) )
 
     ! This thing has not been assembled over MPI
     ! Scatter this 'global' thing regionally, then assemble over MPI, then 
@@ -503,7 +514,7 @@ subroutine hyperbolic_solve()
     call scatter_and_assemble3(neq1, Kphi, pgrav1_acc)
 
     ! Now multiply pgrav1_acc by inverse mass matrix to get the true acc 
-    pgrav1_acc = pgrav1_acc * hyp_minv1
+    pgrav1_acc = ((pgrav1_acc * hyp_minv1) - chi * pgrav1_vel)/(1 + chi*hyp_half_dt)
 
     ! corrector step: 
     pgrav1_vel = pgrav1_vel + hyp_half_dt * pgrav1_acc
@@ -512,7 +523,8 @@ subroutine hyperbolic_solve()
     pgrav1(0)      = 0.0_CUSTOM_REAL
     pgrav1_vel(0)  = 0.0_CUSTOM_REAL
     pgrav1_acc(0)  = 0.0_CUSTOM_REAL
-  enddo
+  enddo ! end of substeps
+
 
   ! Store the load for the next time: 
   stored_RHS1(:) = gravload1(:)
@@ -567,20 +579,23 @@ subroutine compute_Kphi()
 
   ! For each region, we compute the stiffness * phi vectot 
   ! Inner core
-  call compute_Kphi_region(NSPEC_INNER_CORE, nnode_ic1, gdof_ic1, inode_elmt_ic1, Kphi_ic, ibool_inner_core, & 
-                               xstore_inner_core, ystore_inner_core, zstore_inner_core)
+  call compute_Kphi_region(NGLOB_INNER_CORE, NSPEC_INNER_CORE, nnode_ic1, gdof_ic1, inode_elmt_ic1, & 
+                           Kphi_ic, ibool_inner_core,  xstore_inner_core, ystore_inner_core, zstore_inner_core, .true.)
 
   ! Outer core
-  call compute_Kphi_region(NSPEC_OUTER_CORE, nnode_oc1, gdof_oc1, inode_elmt_oc1, Kphi_oc, ibool_outer_core, & 
-                               xstore_outer_core, ystore_outer_core, zstore_outer_core)
+  call compute_Kphi_region(NGLOB_OUTER_CORE, NSPEC_OUTER_CORE, nnode_oc1, gdof_oc1, inode_elmt_oc1, & 
+                          Kphi_oc, ibool_outer_core, & 
+                               xstore_outer_core, ystore_outer_core, zstore_outer_core, .false.)
 
   ! Crust mantle 
-  call compute_Kphi_region(NSPEC_CRUST_MANTLE, nnode_cm1, gdof_cm1, inode_elmt_cm1, Kphi_cm, ibool_crust_mantle, & 
-                               xstore_crust_mantle, ystore_crust_mantle, zstore_crust_mantle)
+  call compute_Kphi_region(NGLOB_CRUST_MANTLE, NSPEC_CRUST_MANTLE, nnode_cm1, gdof_cm1, inode_elmt_cm1, & 
+                           Kphi_cm, ibool_crust_mantle, & 
+                               xstore_crust_mantle, ystore_crust_mantle, zstore_crust_mantle, .false.)
 
   if (ADD_TRINF) then
-    call compute_Kphi_region(NSPEC_TRINFINITE, nnode_trinf1, gdof_trinf1, inode_elmt_trinf1, Kphi_trinf, ibool_trinfinite, & 
-                               xstore_trinfinite, ystore_trinfinite, zstore_trinfinite)
+    call compute_Kphi_region(NGLOB_TRINFINITE, NSPEC_TRINFINITE, nnode_trinf1, gdof_trinf1, inode_elmt_trinf1, & 
+                            Kphi_trinf, ibool_trinfinite, & 
+                               xstore_trinfinite, ystore_trinfinite, zstore_trinfinite, .false.)
   endif 
 
   ! Infinite elements 
@@ -625,39 +640,47 @@ end subroutine
 
 
 
-subroutine compute_Kphi_region(nelem, nnode1, reg_gdof1, inode_elmt1, Kphi_reg, ibool, & 
-                               xstore, ystore, zstore)
-! Computes the local matrix vector product K\phi for given region
+subroutine compute_Kphi_region(nglob, nelem, nnode1, reg_gdof1, inode_elmt1, Kphi_reg, ibool, & 
+                               xstore, ystore, zstore, isInnerCore)
+  ! Computes the local matrix vector product K\phi for given region
 
-use siem_gll_library, only: NGNOD_INF, zwgljd, dshape_function_hex8, gll_quadrature, kdble
-use siem_math_library, only: determinant,invert
+  use siem_gll_library, only: NGNOD_INF, zwgljd, dshape_function_hex8, gll_quadrature, kdble
+  use siem_math_library, only: determinant,invert
+  use specfem_par_innercore, only: idoubling_inner_core
+  use constants, only: IFLAG_IN_FICTITIOUS_CUBE
 
-implicit none 
+  implicit none 
 
-integer, intent(in)    :: nelem, nnode1
-integer, intent(in)    :: inode_elmt1(NGLLCUBE_INF, nelem) 
-integer, intent(in)    :: reg_gdof1(nnode_ic1) 
-integer,intent(in)     :: ibool(NGLLX,NGLLY,NGLLZ,nelem)
-  real(kind=CUSTOM_REAL),intent(in) :: xstore(nnode),ystore(nnode),zstore(nnode)
-real(kind=CUSTOM_REAL) :: Kphi_reg(nnode1)
+  integer, intent(in)    :: nelem, nnode1, nglob
+  integer, intent(in)    :: inode_elmt1(NGLLCUBE_INF, nelem) 
+  integer, intent(in)    :: reg_gdof1(nnode1) 
+  integer,intent(in)     :: ibool(NGLLX,NGLLY,NGLLZ,nelem)
+    real(kind=CUSTOM_REAL),intent(in) :: xstore(nglob), ystore(nglob), zstore(nglob)
+  real(kind=CUSTOM_REAL) :: Kphi_reg(nnode1)
+  logical :: isInnerCore
 
-! local 
-integer :: i,j,k,l,p,q,i_elmt, igll, comp
-integer :: inode(NGLLCUBE_INF)
-real(kind=CUSTOM_REAL) :: philoc(NGLLX_INF,NGLLY_INF,NGLLZ_INF)
-real(kind=CUSTOM_REAL) :: local_val(NGLLX_INF,NGLLY_INF,NGLLZ_INF)
-real(kind=CUSTOM_REAL) :: detjac, sum
-real(kind=kdble) :: gll_weights(NGLLCUBE_INF), gll_points(NDIM,NGLLCUBE_INF)
-real(kind=kdble) :: xigll1(NGLLX_INF),wxgll1(NGLLX_INF)
-real(kind=kdble) :: etagll1(NGLLY_INF),wygll1(NGLLY_INF)
-real(kind=kdble) :: zetagll1(NGLLZ_INF),wzgll1(NGLLZ_INF)
-real(kind=kdble) :: dshape_hex8(NDIM,NGNOD_INF,NGLLCUBE_INF)
-real(kind=kdble) :: dlagrange_gll(NDIM,NGLLCUBE_INF,NGLLCUBE_INF)
-real(kind=kdble) :: lagrange_gll(NGLLCUBE_INF,NGLLCUBE_INF)
-integer :: ignod(NGNOD_INF)
+  ! local 
+  integer :: i,j,k,l,p,q,i_elmt, igll, comp, sig, tau, nu
+  integer :: inode(NGLLCUBE_INF)
+  real(kind=CUSTOM_REAL) :: jacloc(NDIM, NDIM)
+  real(kind=CUSTOM_REAL) :: philoc(NGLLX_INF,NGLLY_INF,NGLLZ_INF)
+  real(kind=CUSTOM_REAL) :: local_val(NGLLX_INF,NGLLY_INF,NGLLZ_INF)
+  real(kind=CUSTOM_REAL) :: detjac(NGLLX_INF, NGLLY_INF, NGLLZ_INF)
+  real(kind=kdble) :: gll_weights(NGLLCUBE_INF), gll_points(NDIM,NGLLCUBE_INF)
+  real(kind=kdble) :: xigll1(NGLLX_INF),wxgll1(NGLLX_INF)
+  real(kind=kdble) :: Pikl(NDIM, NGLLX_INF, NGLLY_INF, NGLLZ_INF)
+  real(kind=kdble) :: etagll1(NGLLY_INF),wygll1(NGLLY_INF)
+  real(kind=kdble) :: zetagll1(NGLLZ_INF),wzgll1(NGLLZ_INF)
+  real(kind=kdble) :: dshape_hex8(NDIM,NGNOD_INF,NGLLCUBE_INF)
+  real(kind=kdble) :: dlagrange_gll(NDIM,NGLLCUBE_INF,NGLLCUBE_INF), hprime(NGLLX_INF,NGLLX_INF)
+  real(kind=kdble) :: lagrange_gll(NGLLCUBE_INF,NGLLCUBE_INF)
+  integer :: ignod(NGNOD_INF)
 
 
-real(kind=CUSTOM_REAL) :: coord(NGNOD_INF,NDIM),jac(NDIM,NDIM)
+  real(kind=CUSTOM_REAL) :: coord(NGNOD_INF,NDIM),jac(NDIM,NDIM, NGLLX_INF, NGLLY_INF, NGLLZ_INF)
+
+  ! TODO: This only works for NGLLZ_INF = NGLLX_INF = NGLLY_INF
+
 
   ! Get the lagrange in each direction at GLLs 
   call zwgljd(xigll1,   wxgll1, NGLLX_INF, real(GAUSSALPHA, 8), real(GAUSSBETA,8))
@@ -673,13 +696,24 @@ real(kind=CUSTOM_REAL) :: coord(NGNOD_INF,NDIM),jac(NDIM,NDIM)
   call gll_quadrature(NDIM,NGLLX_INF,NGLLY_INF,NGLLZ_INF,NGLLCUBE_INF,gll_points,gll_weights, &
                       lagrange_gll,dlagrange_gll)
 
+  hprime(:,:) = real(dlagrange_gll(1,1:NGLLX_INF,1:NGLLX_INF), kind=CUSTOM_REAL)
 
 
-! Scatter the global phi to the elemental level 
+  Kphi_reg(:) = zero 
+
   do i_elmt = 1, nelem
+
+
+    ! skip the duplicated/fictional IC elements
+    if (isInnerCore) then
+      if (idoubling_inner_core(i_elmt) == IFLAG_IN_FICTITIOUS_CUBE) cycle
+    endif
+
+
     inode(:) = inode_elmt1(:,i_elmt)
 
-    ! gather. inode_elmt1 is ordered with x changing fastest, then y, then z
+
+    ! Scatter the global phi to the elemental level 
     do k = 1,NGLLZ_INF
       do j = 1,NGLLY_INF
         do i = 1,NGLLX_INF
@@ -689,57 +723,71 @@ real(kind=CUSTOM_REAL) :: coord(NGNOD_INF,NDIM),jac(NDIM,NDIM)
       enddo
     enddo
 
-  ! now compute the matrix vector product 
-  
-  ! Get coords of the element corners
-  ignod(1) = ibool(1,1,1,i_elmt);             ignod(2) = ibool(NGLLX,1,1,i_elmt)
-  ignod(3) = ibool(NGLLX,NGLLY,1,i_elmt);     ignod(4) = ibool(1,NGLLY,1,i_elmt)
-  ignod(5) = ibool(1,1,NGLLZ,i_elmt);         ignod(6) = ibool(NGLLX,1,NGLLZ,i_elmt)
-  ignod(7) = ibool(NGLLX,NGLLY,NGLLZ,i_elmt); ignod(8) = ibool(1,NGLLY,NGLLZ,i_elmt)
-  coord(:,1) = xstore(ignod)
-  coord(:,2) = ystore(ignod)
-  coord(:,3) = zstore(ignod)
+    ! now compute the matrix vector product 
 
-    
-  ! reinitialise for each element
-  local_val = 0.0_CUSTOM_REAL
+    ! Get coords of the element corners
+    ignod(1) = ibool(1,1,1,i_elmt);             ignod(2) = ibool(NGLLX,1,1,i_elmt)
+    ignod(3) = ibool(NGLLX,NGLLY,1,i_elmt);     ignod(4) = ibool(1,NGLLY,1,i_elmt)
+    ignod(5) = ibool(1,1,NGLLZ,i_elmt);         ignod(6) = ibool(NGLLX,1,NGLLZ,i_elmt)
+    ignod(7) = ibool(NGLLX,NGLLY,NGLLZ,i_elmt); ignod(8) = ibool(1,NGLLY,NGLLZ,i_elmt)
+    coord(:,1) = xstore(ignod)
+    coord(:,2) = ystore(ignod)
+    coord(:,3) = zstore(ignod)
 
-  ! TODO: This only works for NGLLZ_INF = NGLLX_INF = NGLLY_INF
-  ! because of p and q -- needs a safety check
-  do l = 1,NGLLZ_INF
-    do k = 1,NGLLY_INF
-      do i = 1,NGLLX_INF
-          
-      igll = NGLLX_INF*NGLLY_INF*(l-1) + NGLLX_INF*(k-1) + i
-      jac = real(matmul(dshape_hex8(:,:,igll), coord), kind=CUSTOM_REAL)
-      detjac = determinant(jac)
-
-      call invert(jac)
-      !xixl    = jac(1,1); xiyl    = jac(2,1); xizl    = jac(3,1)
-      !etaxl   = jac(1,2); etayl   = jac(2,2); etazl   = jac(3,2)
-      !gammaxl = jac(1,3); gammayl = jac(2,3); gammazl = jac(3,3)
-        do p = 1, NGLLZ_INF
-          do q = 1, NGLLZ_INF
-            do comp = 1,3
-              sum = sum + (philoc(p,k,l) * dlagrange_gll(1, i, p) * jac(comp,1)   &  
-                         + philoc(i,p,l) * dlagrange_gll(2, k, p) * jac(comp,2)   & 
-                         + philoc(i,k,p) * dlagrange_gll(3, l, p) * jac(comp,3))* &
-                         (dlagrange_gll(1, i, q) * jac(comp,1) + & 
-                          dlagrange_gll(2, k, q) * jac(comp,2) + & 
-                          dlagrange_gll(3, l, q) * jac(comp,3)  )
-            enddo 
-          enddo 
-        enddo 
-        
-        ! Add contribution for this gll 
-        local_val(i,k,l) =  local_val(i,k,l)  + sum * gll_weights(igll) * detjac
+    ! Compute jacobian for each gll in the element: 
+    do l = 1,NGLLZ_INF
+      do k = 1,NGLLY_INF
+        do i = 1,NGLLX_INF
+          igll = NGLLX_INF*NGLLY_INF*(l-1) + NGLLX_INF*(k-1) + i
+          jacloc = real(matmul(dshape_hex8(:,:,igll), coord), kind=CUSTOM_REAL)
+          detjac(i,k,l) = determinant(jacloc)
+          call invert(jacloc)
+          jac(:,:, i,k,l) = jacloc 
+        enddo
       enddo 
     enddo 
-  enddo 
-  
 
-  ! gather (assemble back over elements for the region)
-  do k = 1,NGLLZ_INF
+    ! reinitialise for each element
+    local_val = 0.0_CUSTOM_REAL
+
+    ! Compute intermediate values 
+    Pikl = zero 
+    do comp = 1, NDIM
+      do l = 1,NGLLZ_INF
+        do k = 1,NGLLY_INF
+          do i = 1,NGLLX_INF
+            do p = 1, NGLLZ_INF
+              Pikl(comp, i, k, l) = Pikl(comp,i, k, l)  + philoc(p,k,l) * jac(comp, 1, i,k,l) * hprime(i,p) &
+                                                        + philoc(i,p,l) * jac(comp, 2, i,k,l) * hprime(k,p) & 
+                                                        + philoc(i,k,p) * jac(comp, 3, i,k,l) * hprime(l,p)
+            enddo ! p
+          enddo ! i
+        enddo !k
+      enddo! l
+    enddo !icomp
+
+    ! Now compute actual element contributions
+    local_val = zero 
+    do nu = 1,NGLLZ_INF
+      do tau = 1,NGLLY_INF
+        do sig = 1,NGLLX_INF
+          do comp = 1, NDIM
+          do q = 1, NGLLX_INF
+          local_val(sig,tau,nu) = local_val(sig,tau,nu) +  & 
+            (Pikl(comp, q, tau, nu)*hprime(q,sig)*jac(comp, 1, q, tau, nu) *                    & 
+              detjac(q,tau,nu)*gll_weights(NGLLX_INF*NGLLY_INF*(nu-1) + NGLLX_INF*(tau-1) + q)) & 
+          + (Pikl(comp, sig, q, nu)*hprime(q,tau)*jac(comp, 2, sig, q, nu) *                    &
+              detjac(sig,q,nu)*gll_weights(NGLLX_INF*NGLLY_INF*(nu-1) + NGLLX_INF*(q-1) + sig)) &  
+          + (Pikl(comp, sig, tau, q)*hprime(q,nu)*jac(comp, 3, sig, tau, q) *                   &
+              detjac(sig,tau,q)*gll_weights(NGLLX_INF*NGLLY_INF*(q-1) + NGLLX_INF*(tau-1) + sig))
+          enddo 
+          enddo ! comp
+        enddo !sig
+      enddo ! tau
+    enddo ! nu
+  
+    ! gather (assemble back over elements for the region)
+    do k = 1,NGLLZ_INF
       do j = 1,NGLLY_INF
         do i = 1,NGLLX_INF
           igll = inode(NGLLX_INF*NGLLY_INF*(k-1) + NGLLX_INF*(j-1) + i)
