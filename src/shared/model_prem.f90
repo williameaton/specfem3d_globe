@@ -249,43 +249,7 @@
       vp = 11.0487d0 - 4.0362d0*x + 4.8023d0*x*x - 13.5732d0*x*x*x
 
       if(FORCE_PREM_NEUTRAL_BUOYANCY)then 
-        ! SPECFEM assumes N^2 = 0 based on its fluid formulation but 
-        ! that is not true for PREM. Here, modifies OC to force N2 =0 
-        ! This means we HAVE to change something from PREM - it can't be
-        ! consistent with PREM. The simplest case for computation is 
-        ! if we let g and rho be the same as PREM, then adapt kappa to 
-        ! enfore the stratification - this is a choice and other schemes, 
-        ! e.g. fixing kappa and modifying rho could be chosen. 
-        ! To do this: N^2 =  (1/rho) (\nabla \rho - \rho/(vp^2)\bfg ) \cdot \bfg
-        ! thus for neutral strat in a 1D Radial model we require only 
-        ! (1/rho) (drho/dr - \rho/(vp^2) \bfg ) \cdot \bfg = 0
-        ! with bfg = - g \bfr 
-        !  \rho/(vp^2) g^2   = drho/dr g which can be re-arranged for kappa
-        ! this follows Chaljub and Valette (2003)
-        
-        ! Compute gravity acc down: 
-        xicb = RICB/R_PLANET
-
-        ratio = RICB / r
-
-        constval_ICB =  ratio*ratio*RICB * &
-                            (0.168999999d0        +          &
-                             0.31595d0*xICB       -          &
-                             1.03910d0*xICB*xICB  +          &
-                             0.92135d0*xICB*xICB*xICB )
-
-        g_OC = r * (4.193833333333333    &
-                -       0.31595d0 * x        &
-                -       0.72852d0 * x*x      &
-                -       0.92135d0 * x*x*x    &
-            )
-
-        gval =  g_OC + constval_ICB
-
-        ! vp = (- gval * 4.0d0*PI*GRAV * 1000 * 6371.0d0*rho*1000.0 /drhodr)**(0.5d0) !(- (rho * gval) /  ( drhodr /6371.0d0) )**0.5
-        ! would be in SI units. But we want km/s so need to divide by 1000 which is only 
-        ! the 5.34 is 4 pi G *  6371000 * 1000 / (1000**0.5) to avoid lots of large number multiplication
-        vp = (- gval * 5.343099474510157d0 * rho /drhodr)**(0.5d0) / 1000.0d0 
+        call get_N2_OC_Vp(x, r, vp, rho, RICB, R_PLANET)
       endif 
 
     endif
@@ -578,6 +542,11 @@
     else
       ! PREM
       vpv = 11.0487d0 - 4.0362d0*x + 4.8023d0*x*x - 13.5732d0*x*x*x
+
+      if(FORCE_PREM_NEUTRAL_BUOYANCY)then 
+          call get_N2_OC_Vp(x, r, vpv, rho, RICB, R_PLANET)
+      endif 
+
     endif
     vsv = 0.0d0
     vph = vpv
@@ -992,3 +961,52 @@
   rho = rho * 1000.0d0 / RHOAV
 
   end subroutine prem_density
+
+
+  subroutine get_N2_OC_Vp(x, r, vp, rho, RICB, R_PLANET)
+    ! SPECFEM assumes N^2 = 0 based on its fluid formulation but 
+    ! that is not true for PREM. Here, modifies OC to force N2 =0 
+    ! This means we HAVE to change something from PREM - it can't be
+    ! consistent with PREM. The simplest case for computation is 
+    ! if we let g and rho be the same as PREM, then adapt kappa to 
+    ! enfore the stratification - this is a choice and other schemes, 
+    ! e.g. fixing kappa and modifying rho could be chosen. 
+    ! To do this: N^2 =  (1/rho) (\nabla \rho - \rho/(vp^2)\bfg ) \cdot \bfg
+    ! thus for neutral strat in a 1D Radial model we require only 
+    ! (1/rho) (drho/dr - \rho/(vp^2) \bfg ) \cdot \bfg = 0
+    ! with bfg = - g \bfr 
+    !  \rho/(vp^2) g^2   = drho/dr g which can be re-arranged for kappa
+    implicit none 
+
+    ! Args: 
+    double precision :: x, r, vp, RICB, R_PLANET, rho
+
+    ! local
+    double precision :: xicb, ratio, constval_ICB, g_OC, gval, drhodr
+
+    drhodr = -1.2638d0 - 2.0d0*3.6426d0*x - 3.0d0*5.5281d0*x*x
+
+    xicb = RICB/R_PLANET
+
+    ratio = RICB / r
+
+    constval_ICB =  ratio*ratio*RICB * &
+                        (0.168999999d0        +          &
+                          0.31595d0*xICB       -          &
+                          1.03910d0*xICB*xICB  +          &
+                          0.92135d0*xICB*xICB*xICB )
+
+    g_OC = r * (4.193833333333333    &
+            -       0.31595d0 * x        &
+            -       0.72852d0 * x*x      &
+            -       0.92135d0 * x*x*x    &
+        )
+
+    gval =  g_OC + constval_ICB
+
+    ! vp = (- gval * 4.0d0*PI*GRAV * 1000 * 6371.0d0*rho*1000.0 /drhodr)**(0.5d0) !(- (rho * gval) /  ( drhodr /6371.0d0) )**0.5
+    ! would be in SI units. But we want km/s so need to divide by 1000 which is only 
+    ! the 5.34 is 4 pi G *  6371000 * 1000 / (1000**0.5) to avoid lots of large number multiplication
+    vp = (- gval * 5.343099474510157d0 * rho /drhodr)**(0.5d0) / 1000.0d0 
+
+  end subroutine
