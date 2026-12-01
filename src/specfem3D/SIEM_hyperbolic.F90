@@ -131,21 +131,30 @@ subroutine hyperbolic_prepare()
     ! cg  = velocity of the pgrav waves
     ! chi = gravity damping factor 
     ! Compute stable timestep 
-    cg  = 1.0d0 
+    dx_max = 1.0d0 ! non dimensional
+    cg  = 100.0d0    ! non dimensional
     chi = 5.0d0
+
+    ! non dim dt 
     hyp_dt = HYPERBOLIC_CFL * dx_max / cg 
+
+    ! nhypiters might not exactly hit the DT 
+    ! once we have nhypiters we should recalc
+    ! the hyp_dt so it lines up exactly 
+    nhypiters = deltat /hyp_dt ! closest integer
+    if (nhypiters.eq.0) nhypiters = 1
+    if (nhypiters.lt.0)then 
+      write(*,*)"nhypiters = ", nhypiters
+      stop 'ERROR in nhypiters '
+    endif 
+    hyp_dt = deltat/nhypiters ! fix to match elastic timestep
+
 
     hyp_half_dt = hyp_dt / 2.0_CUSTOM_REAL
     hyp_half_dt2 = hyp_dt * hyp_half_dt
 
     cg2 = cg*cg
 
-
-    ! nhypiters might not exactly hit the DT 
-    ! once we have nhypiters we should recalc
-    ! the hyp_dt so it lines up exactly 
-    nhypiters = DT/hyp_dt ! closest integer
-    hyp_dt = DT/nhypiters ! fix to match elastic timestep
 
     ! Construct mass/attenuation matrices
     call construct_hyp_mass_attenuation_matrices()
@@ -283,7 +292,6 @@ subroutine construct_hyp_mass_attenuation_matrices()
 
   ! --------- Compute global mass inverse ---------
   do i = 1, neq1
-
     if (.not.is_finite_node(i))then 
       ! infinite element node 
       hyp_minv1(i) = infinite_mass 
@@ -448,7 +456,7 @@ subroutine hyperbolic_solve()
   ! this single elastic timestep 
   use siem_poisson, only: compute_poisson_load3
   use specfem_par_full_gravity, only: gravload1
-  use siem_solver_mpi, only: scatter_and_assemble3
+  use siem_solver_mpi, only: scatter_and_assemble3, interpolate3to5
 
   implicit none 
 
@@ -474,7 +482,7 @@ subroutine hyperbolic_solve()
     pgrav1 = pgrav1 + pgrav1_vel * hyp_dt + pgrav1_acc * hyp_half_dt2
 
     ! Reuse vel array for predictor vel since we just add dt/2 acc
-    pgrav1_vel = pgrav1_vel + hyp_half_dt
+    pgrav1_vel = pgrav1_vel + hyp_half_dt * pgrav1_acc
 
     ! Calculation of acceleration
     ! Current RHS is combo of old and new load depending on timestep
@@ -509,7 +517,41 @@ subroutine hyperbolic_solve()
   ! Store the load for the next time: 
   stored_RHS1(:) = gravload1(:)
 
-  
+
+  ! We now have the updated pgrav, we need to pass it back to the regional
+  ! arrays for coupling to the elastic system. We also require it at 5 GLL 
+  ! instead of 3 so need to interpolate upwards 
+  pgrav_ic1(:) = pgrav1(gdof_ic1(:))
+  pgrav_oc1(:) = pgrav1(gdof_oc1(:))
+  pgrav_cm1(:) = pgrav1(gdof_cm1(:))
+  if (ADD_TRINF)then 
+     pgrav_trinf1(:) = pgrav1(gdof_trinf1(:))
+  endif 
+  pgrav_inf1(:) = pgrav1(gdof_inf1(:))
+
+  call interpolate3to5(NSPEC_INNER_CORE,NGLOB_INNER_CORE,nnode_ic1, &
+                       inode_elmt_ic,nmir_ic,inode_map_ic,is_active_gll,&
+                       igll_active_on,pgrav_ic1,pgrav_ic)
+
+  call interpolate3to5(NSPEC_OUTER_CORE,NGLOB_OUTER_CORE,nnode_oc1, &
+                       inode_elmt_oc,nmir_oc,inode_map_oc,is_active_gll,&
+                       igll_active_on,pgrav_oc1,pgrav_oc)
+
+  call interpolate3to5(NSPEC_CRUST_MANTLE,NGLOB_CRUST_MANTLE,nnode_cm1, &
+                       inode_elmt_cm,nmir_cm,inode_map_cm,is_active_gll,&
+                       igll_active_on,pgrav_cm1,pgrav_cm)
+
+  if (ADD_TRINF) then
+    call interpolate3to5(NSPEC_TRINFINITE,NGLOB_TRINFINITE,nnode_trinf1, &
+                         inode_elmt_trinf,nmir_trinf,inode_map_trinf,&
+                         is_active_gll,igll_active_on,pgrav_trinf1,pgrav_trinf)
+  endif
+
+  call interpolate3to5(NSPEC_INFINITE,NGLOB_INFINITE,nnode_inf1, &
+                       inode_elmt_inf,nmir_inf,inode_map_inf,is_active_gll,&
+                       igll_active_on,pgrav_inf1,pgrav_inf)
+
+
 end subroutine 
 
 
@@ -561,7 +603,6 @@ subroutine compute_Kphi()
   call assemble_over_region(nnode_inf1, Kphi, Kphi_inf, gdof_inf1)
 
   Kphi(0) = zero ! points at infinity since phi is 0
-
 end subroutine
 
 
@@ -573,7 +614,7 @@ subroutine assemble_over_region(nnodes, global, regional, gdof)
   integer                :: nnodes 
   integer                :: gdof(nnodes)
   real(kind=CUSTOM_REAL) :: regional(nnodes)
-  real(kind=CUSTOM_REAL) :: global(neq1+1)
+  real(kind=CUSTOM_REAL) :: global(0:neq1)
   integer :: i 
 
   do i = 1, nnodes
@@ -612,6 +653,7 @@ real(kind=kdble) :: etagll1(NGLLY_INF),wygll1(NGLLY_INF)
 real(kind=kdble) :: zetagll1(NGLLZ_INF),wzgll1(NGLLZ_INF)
 real(kind=kdble) :: dshape_hex8(NDIM,NGNOD_INF,NGLLCUBE_INF)
 real(kind=kdble) :: dlagrange_gll(NDIM,NGLLCUBE_INF,NGLLCUBE_INF)
+real(kind=kdble) :: lagrange_gll(NGLLCUBE_INF,NGLLCUBE_INF)
 integer :: ignod(NGNOD_INF)
 
 
