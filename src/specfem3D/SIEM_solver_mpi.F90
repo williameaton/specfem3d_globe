@@ -50,6 +50,7 @@ module siem_solver_mpi
   public :: diagpcg_solver
   public :: diagpcg_solver3
   public :: interpolate3to5
+  public :: scatter_and_assemble3
 
 contains
 

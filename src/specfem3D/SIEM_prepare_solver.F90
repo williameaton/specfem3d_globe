@@ -65,7 +65,7 @@
     else if (POISSON_SOLVER == ISOLVER_PETSC) then
       write(IMAIN,*) "  Poisson solver: PETSc"
     else if(POISSON_SOLVER == ISOLVER_HYPERBOLIC) then 
-      write(IMAIN,*) "  Poisson solver: Hyperbolic"    
+      write(*,*) "  Poisson solver: Hyperbolic"    
     else
       write(IMAIN,*) "  Poisson solver: unknown"
       call exit_MPI(myrank,'Error Poisson solver invalid, POISSON_SOLVER must be 0, 1, or 2')

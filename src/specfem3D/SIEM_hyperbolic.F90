@@ -48,30 +48,33 @@ module siem_hyperbolic
   public :: hyperbolic_prepare    ! siem_prepare_iteration
   public :: hyperbolic_solve      ! siem_solve
 
-  ! Regional mass/attenuation matrices 
-  ! allocated only for assembly of global, then deallocate 
-  real(kind=CUSTOM_REAL), dimension(:), allocatable :: mass_ic, & 
-                                        mass_oc, mass_cm, mass_trinf
-
+  ! Time derivatives of grav pot
+  real(kind=CUSTOM_REAL), dimension(:), allocatable :: pgrav1_vel, pgrav1_acc
 
   ! Global inverse mass matrix (dont need M only M^{-1})
   real(kind=CUSTOM_REAL), dimension(:), allocatable :: hyp_minv1
   logical, dimension(:), allocatable :: is_finite_node
 
+  ! Regional mass/attenuation matrices 
   real(kind=CUSTOM_REAL), dimension(:), allocatable :: hyp_minv_ic, & 
                                 hyp_minv_oc, hyp_minv_cm, hyp_minv_trinf
-
-  real(kind=CUSTOM_REAL), dimension(:), allocatable :: pgrav1_vel, pgrav1_acc
 
   ! store old RHS for ramping: 
   real(kind=CUSTOM_REAL), dimension(:), allocatable :: stored_RHS1
 
+  ! Vector that is K \cdot phi from local assembly for each region
+  real(kind=CUSTOM_REAL), dimension(:),allocatable :: Kphi_ic, & 
+        Kphi_oc, Kphi_cm, Kphi_trinf,  Kphi_inf
+
+  ! Global K phi vector 
+  real(kind=CUSTOM_REAL), dimension(:), allocatable :: Kphi
 
   ! Timestepping stuff: 
   integer                :: nhypiters   ! number of sub-iterations
   real(kind=CUSTOM_REAL) :: hyp_dt       ! dt 
   real(kind=CUSTOM_REAL) :: hyp_half_dt  ! dt/2
   real(kind=CUSTOM_REAL) :: hyp_half_dt2 ! dt^2 / 2
+  real(kind=CUSTOM_REAL) :: cg2 ! speed c_g squared
 
 contains 
 
@@ -116,6 +119,14 @@ subroutine hyperbolic_prepare()
     stored_RHS1 = 0.0_CUSTOM_REAL
 
 
+    allocate(Kphi_cm(nnode_cm1), Kphi_ic(nnode_ic1), Kphi_oc(nnode_oc1), & 
+           Kphi_trinf(nnode_trinf1), Kphi_inf(nnode_inf1), stat=ier)
+    if (ier /= 0)then
+       stop 'Error allocating hyperbolic solver arrays Kphi_regionals'
+    endif 
+
+    
+
     ! Determine the hyperbolic material parameters:
     ! cg  = velocity of the pgrav waves
     ! chi = gravity damping factor 
@@ -126,6 +137,9 @@ subroutine hyperbolic_prepare()
 
     hyp_half_dt = hyp_dt / 2.0_CUSTOM_REAL
     hyp_half_dt2 = hyp_dt * hyp_half_dt
+
+    cg2 = cg*cg
+
 
     ! nhypiters might not exactly hit the DT 
     ! once we have nhypiters we should recalc
@@ -372,7 +386,7 @@ subroutine regional_hyp_mass_att(iregion, nelem, ngll, nglob, reg_minv, &
     do igll = 1, NGLLCUBE_INF
 
       ! Compute jacobian for this gll point 
-      jac(:,:) = real(matmul(dshape_hex8(:,:,igll), coord), kind=CUSTOM_REAL)
+      jac = real(matmul(dshape_hex8(:,:,igll),coord),kind=CUSTOM_REAL)
       detjac = determinant(jac)
 
       ! Contribution to mass for this region 
@@ -391,11 +405,12 @@ subroutine allocate_mass_matrices()
   implicit none 
   integer :: ier 
 
-  ! Allocate the mass matrices for finite regions
+  ! Allocate the mass matrices/Kphi for finite regions
   allocate(hyp_minv_ic(nnode_ic1), &
            hyp_minv_oc(nnode_oc1), & 
            hyp_minv_cm(nnode_cm1), &
            hyp_minv1(0:neq1),      & ! global matrix (array) 
+           Kphi(0:neq1),           & ! global Kphi  (array) 
            is_finite_node(0:neq1), & ! maps the inf nodes
            stat=ier)
 
@@ -433,6 +448,8 @@ subroutine hyperbolic_solve()
   ! this single elastic timestep 
   use siem_poisson, only: compute_poisson_load3
   use specfem_par_full_gravity, only: gravload1
+  use siem_solver_mpi, only: scatter_and_assemble3
+
   implicit none 
 
   real(kind=CUSTOM_REAL) :: real_nhypiters, iter_frac
@@ -454,20 +471,34 @@ subroutine hyperbolic_solve()
     iter_frac = real(iter, kind=CUSTOM_REAL)/real_nhypiters
 
     ! Predictor step for displacement
-    pgrav = pgrav + pgrav1_vel * hyp_dt + pgrav1_acc * hyp_half_dt2
+    pgrav1 = pgrav1 + pgrav1_vel * hyp_dt + pgrav1_acc * hyp_half_dt2
 
     ! Reuse vel array for predictor vel since we just add dt/2 acc
     pgrav1_vel = pgrav1_vel + hyp_half_dt
 
     ! Calculation of acceleration
     ! Current RHS is combo of old and new load depending on timestep
-    ! force = iter_frac*gravload1 + (1.0d0 * stored_RHS1)
+    ! force = iter_frac*gravload1 + (1.0d0-iter_frac) * stored_RHS1
+    call compute_Kphi()
 
-    !pgrav1_acc = 
+    ! Compute the force (RHS)
+    ! cg^2 x (F - Kphi ) -- store it in Kphi for ease of use 
+    Kphi(:) = cg2 * ( ((1.0_CUSTOM_REAL - iter_frac) * stored_RHS1(:) + & 
+                        iter_frac * gravload1(:))               & 
+                     - Kphi(:) )
+
+    ! This thing has not been assembled over MPI
+    ! Scatter this 'global' thing regionally, then assemble over MPI, then 
+    ! gather globally
+    ! We will use the gathered global array to get acceleration by diviidng
+    ! by mass matrix, hence use pgrav1_acc as the global array for RHS 
+    call scatter_and_assemble3(neq1, Kphi, pgrav1_acc)
+
+    ! Now multiply pgrav1_acc by inverse mass matrix to get the true acc 
+    pgrav1_acc = pgrav1_acc * hyp_minv1
 
     ! corrector step: 
     pgrav1_vel = pgrav1_vel + hyp_half_dt * pgrav1_acc
-
 
     ! Enfore BC: phi(r=infty) = 0 (and derivs)
     pgrav1(0)      = 0.0_CUSTOM_REAL
@@ -481,6 +512,195 @@ subroutine hyperbolic_solve()
   
 end subroutine 
 
+
+
+subroutine compute_Kphi()
+  ! Computes the local matrix vector product K\phi for all regions 
+  ! and assembles globally the resulting vector (kphi)
+
+  implicit none 
+
+  ! For each region, we compute the stiffness * phi vectot 
+  ! Inner core
+  call compute_Kphi_region(NSPEC_INNER_CORE, nnode_ic1, gdof_ic1, inode_elmt_ic1, Kphi_ic, ibool_inner_core, & 
+                               xstore_inner_core, ystore_inner_core, zstore_inner_core)
+
+  ! Outer core
+  call compute_Kphi_region(NSPEC_OUTER_CORE, nnode_oc1, gdof_oc1, inode_elmt_oc1, Kphi_oc, ibool_outer_core, & 
+                               xstore_outer_core, ystore_outer_core, zstore_outer_core)
+
+  ! Crust mantle 
+  call compute_Kphi_region(NSPEC_CRUST_MANTLE, nnode_cm1, gdof_cm1, inode_elmt_cm1, Kphi_cm, ibool_crust_mantle, & 
+                               xstore_crust_mantle, ystore_crust_mantle, zstore_crust_mantle)
+
+  if (ADD_TRINF) then
+    call compute_Kphi_region(NSPEC_TRINFINITE, nnode_trinf1, gdof_trinf1, inode_elmt_trinf1, Kphi_trinf, ibool_trinfinite, & 
+                               xstore_trinfinite, ystore_trinfinite, zstore_trinfinite)
+  endif 
+
+  ! Infinite elements 
+  ! Need to build the matrix and compute the action 
+
+  
+  ! Assemble the vector over regions but not over MPI procs 
+  Kphi(:) = zero 
+  call assemble_over_region(nnode_ic1, Kphi, Kphi_ic, gdof_ic1)
+  call assemble_over_region(nnode_oc1, Kphi, Kphi_oc, gdof_oc1)
+  call assemble_over_region(nnode_cm1, Kphi, Kphi_cm, gdof_cm1)
+  call assemble_over_region(nnode_trinf1, Kphi, Kphi_trinf, gdof_trinf1)
+  call assemble_over_region(nnode_inf1, Kphi, Kphi_inf, gdof_inf1)
+
+  Kphi(0) = zero ! points at infinity since phi is 0
+
+end subroutine
+
+
+
+subroutine assemble_over_region(nnodes, global, regional, gdof)
+  ! Assembles regional vector into the global one by mapping gdof
+  implicit none 
+  
+  integer                :: nnodes 
+  integer                :: gdof(nnodes)
+  real(kind=CUSTOM_REAL) :: regional(nnodes)
+  real(kind=CUSTOM_REAL) :: global(neq1+1)
+  integer :: i 
+
+  do i = 1, nnodes
+    global(gdof(i)) = global(gdof(i)) + regional(i)
+  enddo 
+  return
+end subroutine
+
+
+
+subroutine compute_Kphi_region(nelem, nnode1, reg_gdof1, inode_elmt1, Kphi_reg, ibool, & 
+                               xstore, ystore, zstore)
+! Computes the local matrix vector product K\phi for given region
+
+use siem_gll_library, only: NGNOD_INF, zwgljd, dshape_function_hex8, gll_quadrature, kdble
+use siem_math_library, only: determinant,invert
+
+implicit none 
+
+integer, intent(in)    :: nelem, nnode1
+integer, intent(in)    :: inode_elmt1(NGLLCUBE_INF, nelem) 
+integer, intent(in)    :: reg_gdof1(nnode_ic1) 
+integer,intent(in)     :: ibool(NGLLX,NGLLY,NGLLZ,nelem)
+  real(kind=CUSTOM_REAL),intent(in) :: xstore(nnode),ystore(nnode),zstore(nnode)
+real(kind=CUSTOM_REAL) :: Kphi_reg(nnode1)
+
+! local 
+integer :: i,j,k,l,p,q,i_elmt, igll, comp
+integer :: inode(NGLLCUBE_INF)
+real(kind=CUSTOM_REAL) :: philoc(NGLLX_INF,NGLLY_INF,NGLLZ_INF)
+real(kind=CUSTOM_REAL) :: local_val(NGLLX_INF,NGLLY_INF,NGLLZ_INF)
+real(kind=CUSTOM_REAL) :: detjac, sum
+real(kind=kdble) :: gll_weights(NGLLCUBE_INF), gll_points(NDIM,NGLLCUBE_INF)
+real(kind=kdble) :: xigll1(NGLLX_INF),wxgll1(NGLLX_INF)
+real(kind=kdble) :: etagll1(NGLLY_INF),wygll1(NGLLY_INF)
+real(kind=kdble) :: zetagll1(NGLLZ_INF),wzgll1(NGLLZ_INF)
+real(kind=kdble) :: dshape_hex8(NDIM,NGNOD_INF,NGLLCUBE_INF)
+real(kind=kdble) :: dlagrange_gll(NDIM,NGLLCUBE_INF,NGLLCUBE_INF)
+integer :: ignod(NGNOD_INF)
+
+
+real(kind=CUSTOM_REAL) :: coord(NGNOD_INF,NDIM),jac(NDIM,NDIM)
+
+  ! Get the lagrange in each direction at GLLs 
+  call zwgljd(xigll1,   wxgll1, NGLLX_INF, real(GAUSSALPHA, 8), real(GAUSSBETA,8))
+  call zwgljd(etagll1,  wygll1, NGLLY_INF, real(GAUSSALPHA, 8), real(GAUSSBETA,8))
+  call zwgljd(zetagll1, wzgll1, NGLLZ_INF, real(GAUSSALPHA, 8), real(GAUSSBETA,8))
+
+
+  ! get derivatives of shape functions for 8-noded hex
+ call dshape_function_hex8(NDIM,NGNOD_INF,NGLLX_INF,NGLLY_INF,NGLLZ_INF,NGLLCUBE_INF, &
+                            xigll1,etagll1,zetagll1,dshape_hex8)
+
+  ! Get the weights
+  call gll_quadrature(NDIM,NGLLX_INF,NGLLY_INF,NGLLZ_INF,NGLLCUBE_INF,gll_points,gll_weights, &
+                      lagrange_gll,dlagrange_gll)
+
+
+
+! Scatter the global phi to the elemental level 
+  do i_elmt = 1, nelem
+    inode(:) = inode_elmt1(:,i_elmt)
+
+    ! gather. inode_elmt1 is ordered with x changing fastest, then y, then z
+    do k = 1,NGLLZ_INF
+      do j = 1,NGLLY_INF
+        do i = 1,NGLLX_INF
+          philoc(i,j,k) = pgrav1(reg_gdof1(inode(NGLLX_INF*NGLLY_INF*(k-1) + & 
+                                       NGLLX_INF*(j-1) + i)))
+        enddo
+      enddo
+    enddo
+
+  ! now compute the matrix vector product 
+  
+  ! Get coords of the element corners
+  ignod(1) = ibool(1,1,1,i_elmt);             ignod(2) = ibool(NGLLX,1,1,i_elmt)
+  ignod(3) = ibool(NGLLX,NGLLY,1,i_elmt);     ignod(4) = ibool(1,NGLLY,1,i_elmt)
+  ignod(5) = ibool(1,1,NGLLZ,i_elmt);         ignod(6) = ibool(NGLLX,1,NGLLZ,i_elmt)
+  ignod(7) = ibool(NGLLX,NGLLY,NGLLZ,i_elmt); ignod(8) = ibool(1,NGLLY,NGLLZ,i_elmt)
+  coord(:,1) = xstore(ignod)
+  coord(:,2) = ystore(ignod)
+  coord(:,3) = zstore(ignod)
+
+    
+  ! reinitialise for each element
+  local_val = 0.0_CUSTOM_REAL
+
+  ! TODO: This only works for NGLLZ_INF = NGLLX_INF = NGLLY_INF
+  ! because of p and q -- needs a safety check
+  do l = 1,NGLLZ_INF
+    do k = 1,NGLLY_INF
+      do i = 1,NGLLX_INF
+          
+      igll = NGLLX_INF*NGLLY_INF*(l-1) + NGLLX_INF*(k-1) + i
+      jac = real(matmul(dshape_hex8(:,:,igll), coord), kind=CUSTOM_REAL)
+      detjac = determinant(jac)
+
+      call invert(jac)
+      !xixl    = jac(1,1); xiyl    = jac(2,1); xizl    = jac(3,1)
+      !etaxl   = jac(1,2); etayl   = jac(2,2); etazl   = jac(3,2)
+      !gammaxl = jac(1,3); gammayl = jac(2,3); gammazl = jac(3,3)
+        do p = 1, NGLLZ_INF
+          do q = 1, NGLLZ_INF
+            do comp = 1,3
+              sum = sum + (philoc(p,k,l) * dlagrange_gll(1, i, p) * jac(comp,1)   &  
+                         + philoc(i,p,l) * dlagrange_gll(2, k, p) * jac(comp,2)   & 
+                         + philoc(i,k,p) * dlagrange_gll(3, l, p) * jac(comp,3))* &
+                         (dlagrange_gll(1, i, q) * jac(comp,1) + & 
+                          dlagrange_gll(2, k, q) * jac(comp,2) + & 
+                          dlagrange_gll(3, l, q) * jac(comp,3)  )
+            enddo 
+          enddo 
+        enddo 
+        
+        ! Add contribution for this gll 
+        local_val(i,k,l) =  local_val(i,k,l)  + sum * gll_weights(igll) * detjac
+      enddo 
+    enddo 
+  enddo 
+  
+
+  ! gather (assemble back over elements for the region)
+  do k = 1,NGLLZ_INF
+      do j = 1,NGLLY_INF
+        do i = 1,NGLLX_INF
+          igll = inode(NGLLX_INF*NGLLY_INF*(k-1) + NGLLX_INF*(j-1) + i)
+          Kphi_reg(igll) = Kphi_reg(igll) + local_val(i,j,k)
+        enddo
+      enddo
+    enddo
+
+
+  enddo !nelem
+
+
+end subroutine
 
 
 
