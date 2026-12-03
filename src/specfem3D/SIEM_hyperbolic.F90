@@ -134,7 +134,7 @@ subroutine hyperbolic_prepare()
     ! Compute stable timestep 
     dx_max = 1.0d0 ! non dimensional
     cg  = 100.0d0    ! non dimensional
-    chi = 5.0d0
+    chi = HYPERBOLIC_CHI 
 
     ! non dim dt 
     hyp_dt = HYPERBOLIC_CFL * dx_max / cg 

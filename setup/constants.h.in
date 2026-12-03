@@ -1406,8 +1406,8 @@ logical, parameter :: FORCE_PREM_NEUTRAL_BUOYANCY = .false.
 
 
 ! Hyperbolic solver: 
-
 double precision, parameter :: HYPERBOLIC_CFL = 0.5d0 
+double precision, parameter :: HYPERBOLIC_CHI = 5.0d0 
 
 
 ! degrees of freedoms
