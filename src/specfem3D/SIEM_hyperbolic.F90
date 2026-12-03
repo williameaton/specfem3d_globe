@@ -26,6 +26,8 @@
 !=====================================================================
 
 module siem_hyperbolic
+  use siem_solver_mpi, only: scatter_and_assemble3, interpolate3to5
+  use siem_gll_library, only:  kdble
 
   use constants, only: myrank, CUSTOM_REAL, NDIM, GAUSSALPHA, GAUSSBETA, &
                        ADD_TRINF, IMAIN, HYPERBOLIC_CFL
@@ -69,6 +71,13 @@ module siem_hyperbolic
   ! Global K phi vector 
   real(kind=CUSTOM_REAL), dimension(:), allocatable :: Kphi
 
+  ! 
+  real(kind=CUSTOM_REAL), dimension(:,:,:,:,:), allocatable :: XiFac_ic,&
+      XiFac_oc, XiFac_cm, XiFac_trinf
+
+  !
+  real(kind=kdble) ::  hprime(NGLLX_INF,NGLLX_INF)
+
   ! Timestepping stuff: 
   integer                :: nhypiters   ! number of sub-iterations
   real(kind=CUSTOM_REAL) :: hyp_dt       ! dt 
@@ -88,7 +97,7 @@ subroutine hyperbolic_prepare()
     ! local params: 
     integer :: ier
 
-    real(kind=CUSTOM_REAL) :: dx_max, cg
+    real(kind=CUSTOM_REAL) :: cg, eigen_max, vp_max
 
     ! Hyperbolic form is damped/attenuating so we will need a 
     ! Komatitsch 2016 style treatment if doing adjoint simulations
@@ -126,23 +135,43 @@ subroutine hyperbolic_prepare()
        stop 'Error allocating hyperbolic solver arrays Kphi_regionals'
     endif 
 
-    
+    ! Construct mass matrices
+    ! This must be done first because it gets used in get_extrema_MinvK_eigen
+    call construct_hyp_mass_matrix()
+
+    call prepare_Kphi_routine()
+
+
+    ! Use lambda_max to determine stable CFL 
+    ! NOTE: the true eigen_max should be scaled by cg^2 because
+    ! our Kmatrix is computed with that factored out
+    call get_extrema_MinvK_eigen(eigen_max)
+
+
+    ! Max p wave speed x something 
+    ! we could find this absolutely but for now approximate (with some buffer)
+    vp_max = 15000.0d0 /scale_veloc
+    cg = HYPERBOLIC_Vg_FAC * vp_max
+
+    ! We can write the stable dt < 2 /omega_max (Hughes FEM book)
+    ! and we found lambda = \omega^2 + i omega xi/mu 
+    ! hence omega_max = \sqrt{lambda_max} but we need to add the cg^2 
+    ! since it was excluded from K when computing lambda_max
+    ! omega_max = cg * \sqrt{eigen_max}
+    ! x 1.1 to be conservative in case we underestimated eigenmax
+    ! could be absorbed into the CFL
+    hyp_dt = HYPERBOLIC_CFL * 2.d0 / (cg * dsqrt(1.1d0 * eigen_max))
 
     ! Determine the hyperbolic material parameters:
     ! cg  = velocity of the pgrav waves
     ! chi = gravity damping factor 
     ! Compute stable timestep 
-    dx_max = 1.0d0 ! non dimensional
-    cg  = 100.0d0    ! non dimensional
     chi = HYPERBOLIC_CHI 
-
-    ! non dim dt 
-    hyp_dt = HYPERBOLIC_CFL * dx_max / cg 
 
     ! nhypiters might not exactly hit the DT 
     ! once we have nhypiters we should recalc
     ! the hyp_dt so it lines up exactly 
-    nhypiters = deltat /hyp_dt ! closest integer
+    nhypiters = ceiling(deltat /hyp_dt)
     if (nhypiters.eq.0) nhypiters = 1
     if (nhypiters.lt.0)then 
       write(*,*)"nhypiters = ", nhypiters
@@ -150,6 +179,10 @@ subroutine hyperbolic_prepare()
     endif 
     hyp_dt = deltat/nhypiters ! fix to match elastic timestep
 
+    if(myrank.eq.0)then 
+      write(*,*)"number of hyperbolic timesteps: ", nhypiters
+      write(*,*)"hyperbolic dt                 : ", hyp_dt * scale_t
+    endif
 
     hyp_half_dt = hyp_dt / 2.0_CUSTOM_REAL
     hyp_half_dt2 = hyp_dt * hyp_half_dt
@@ -157,14 +190,244 @@ subroutine hyperbolic_prepare()
     cg2 = cg*cg
 
 
-    ! Construct mass/attenuation matrices
-    call construct_hyp_mass_attenuation_matrices()
+
 end subroutine 
 
 
 
-subroutine construct_hyp_mass_attenuation_matrices()
-  ! Creates the mass and attenuation matrices
+subroutine prepare_Kphi_routine()
+  ! Some parts of the Kphi calculation can be pre-calculated 
+  ! in my notation this matrix (symmetric) is capital Xi 
+  
+  implicit none 
+  allocate(XiFac_ic(6, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NSPEC_INNER_CORE), &
+           XiFac_oc(6, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NSPEC_OUTER_CORE), &
+           XiFac_cm(6, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NSPEC_CRUST_MANTLE))  
+
+  call regional_XiFac(xifac_ic, ibool_inner_core, xstore_inner_core, &
+                      ystore_inner_core, zstore_inner_core, & 
+                      NSPEC_INNER_CORE, NGLOB_INNER_CORE)
+  call regional_XiFac(xifac_oc, ibool_outer_core, xstore_outer_core, &
+                      ystore_outer_core, zstore_outer_core, & 
+                      NSPEC_OUTER_CORE, NGLOB_OUTER_CORE)
+  call regional_XiFac(XiFac_cm, ibool_crust_mantle, xstore_crust_mantle, &
+                      ystore_crust_mantle, zstore_crust_mantle, & 
+                      NSPEC_CRUST_MANTLE, NGLOB_CRUST_MANTLE)
+
+
+        
+  if (ADD_TRINF)then 
+      allocate(XiFac_trinf(6, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NSPEC_TRINFINITE)) 
+      call regional_XiFac(XiFac_trinf, ibool_trinfinite, xstore_trinfinite,&
+                          ystore_trinfinite, zstore_trinfinite, NSPEC_TRINFINITE,& 
+                          NGLOB_TRINFINITE)
+  endif 
+
+end subroutine
+
+
+subroutine regional_XiFac(xifac_reg, ibool, xstore, ystore, zstore, nelem, nglob)
+  use siem_gll_library, only: NGNOD_INF, zwgljd, dshape_function_hex8, gll_quadrature, kdble
+  use siem_math_library, only: determinant,invert
+
+  implicit none 
+
+  integer :: nelem, nglob
+  integer,intent(in)     :: ibool(NGLLX,NGLLY,NGLLZ,nelem)
+  real(kind=CUSTOM_REAL),intent(in) :: xstore(nglob), ystore(nglob), zstore(nglob)
+  real(kind=CUSTOM_REAL) :: xifac_reg(6, NGLLX_INF, NGLLY_INF, NGLLZ_INF, nelem)
+  real(kind=CUSTOM_REAL) :: coord(NGNOD_INF,NDIM), jac(NDIM,NDIM)
+  real(kind=kdble) :: dshape_hex8(NDIM,NGNOD_INF,NGLLCUBE_INF)
+  real(kind=kdble) :: xigll1(NGLLX_INF),wxgll1(NGLLX_INF)
+  real(kind=kdble) :: etagll1(NGLLY_INF),wygll1(NGLLY_INF)
+  real(kind=kdble) :: zetagll1(NGLLZ_INF),wzgll1(NGLLZ_INF)
+
+  integer :: comp, i,j,k, i_elmt, igll 
+  real(kind=CUSTOM_REAL) ::  xifac_tmp(6)
+  real(kind=kdble) :: gllw(NGLLCUBE_INF), detjac, gll_points(NDIM,NGLLCUBE_INF)
+  integer :: ignod(NGNOD_INF)
+  real(kind=kdble) :: lagrange_gll(NGLLCUBE_INF,NGLLCUBE_INF)
+  real(kind=kdble) :: dlagrange_gll(NDIM,NGLLCUBE_INF,NGLLCUBE_INF)
+
+
+
+  ! Get the lagrange in each direction at GLLs 
+  call zwgljd(xigll1,   wxgll1, NGLLX_INF, real(GAUSSALPHA, 8), real(GAUSSBETA,8))
+  call zwgljd(etagll1,  wygll1, NGLLY_INF, real(GAUSSALPHA, 8), real(GAUSSBETA,8))
+  call zwgljd(zetagll1, wzgll1, NGLLZ_INF, real(GAUSSALPHA, 8), real(GAUSSBETA,8))
+  ! get derivatives of shape functions for 8-noded hex
+  call dshape_function_hex8(NDIM,NGNOD_INF,NGLLX_INF,NGLLY_INF,NGLLZ_INF,NGLLCUBE_INF, &
+                            xigll1,etagll1,zetagll1,dshape_hex8)
+
+   call gll_quadrature(NDIM, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NGLLCUBE_INF, &
+                       gll_points, gllw, lagrange_gll, dlagrange_gll)
+
+  xifac_reg = zero 
+
+  do i_elmt = 1, nelem
+
+
+    ! Get coords of the element corners
+    ignod(1) = ibool(1,1,1,i_elmt);             ignod(2) = ibool(NGLLX,1,1,i_elmt)
+    ignod(3) = ibool(NGLLX,NGLLY,1,i_elmt);     ignod(4) = ibool(1,NGLLY,1,i_elmt)
+    ignod(5) = ibool(1,1,NGLLZ,i_elmt);         ignod(6) = ibool(NGLLX,1,NGLLZ,i_elmt)
+    ignod(7) = ibool(NGLLX,NGLLY,NGLLZ,i_elmt); ignod(8) = ibool(1,NGLLY,NGLLZ,i_elmt)
+    coord(:,1) = xstore(ignod)
+    coord(:,2) = ystore(ignod)
+    coord(:,3) = zstore(ignod)
+
+    ! Compute jacobian for each gll in the element: 
+    do k = 1,NGLLZ_INF
+      do j = 1,NGLLY_INF
+        do i = 1,NGLLX_INF
+          igll = NGLLX_INF*NGLLY_INF*(k-1) + NGLLX_INF*(j-1) + i
+          jac = real(matmul(dshape_hex8(:,:,igll), coord), kind=CUSTOM_REAL)
+          detjac  = determinant(jac)
+          call invert(jac)
+       
+          xifac_tmp = zero 
+          do comp = 1, 3
+            xifac_tmp(1) = xifac_tmp(1) +  jac(comp,1)*jac(comp,1) !11
+            xifac_tmp(2) = xifac_tmp(2) +  jac(comp,2)*jac(comp,2) !22
+            xifac_tmp(3) = xifac_tmp(3) +  jac(comp,3)*jac(comp,3) !33
+            xifac_tmp(4) = xifac_tmp(4) +  jac(comp,1)*jac(comp,2) !12
+            xifac_tmp(5) = xifac_tmp(5) +  jac(comp,1)*jac(comp,3) !13
+            xifac_tmp(6) = xifac_tmp(6) +  jac(comp,2)*jac(comp,3) !23
+          enddo 
+      
+          xifac_reg(:,i,j,k,i_elmt) = xifac_tmp * detjac * gllw(igll)
+        enddo
+      enddo 
+    enddo 
+  enddo 
+
+
+
+end subroutine
+
+
+subroutine get_extrema_MinvK_eigen(lambda_max)
+  ! The timestepping stability depends on the maximum eigenvalue of M^{-1}K 
+  ! Which we can find using a power method: 
+  ! https://interactivetextbooks.tudelft.nl/linear-algebra/Chapter9/PowerMethod.html
+  ! Goal is to A^k v ≈ λ^k 
+  ! To do this we do the following: 
+  ! (1) Create a vector, x, of size neq and initialise with some values 
+  ! (2) Loop iterations: 
+  !     i.    Solve (M^{-1}K)x = y 
+  !     ii.   set x_new = y/max(abs(y))
+  !     iii.  Repeat
+  ! TO DO - add reliable lambda min
+    use siem_math_library_mpi, only: maxvec,minvec
+
+  implicit none 
+
+  integer :: i 
+  real(kind=CUSTOM_REAL) :: xvec(0:neq1), Kpotass(0:neq1)
+  real(kind=CUSTOM_REAL) :: mu, xmax, lambda_max, sigma
+  
+  write(*,*)"Searching for eigens..."
+
+  ! (1) Initialise the xvec as 1, -1, 1 etc
+  ! We will assemble this xvec across ranks. To avoid an extra array
+  ! lets put it into Kpotass and then assemble it into xvec (use Kpotass)
+  ! as a tmp array
+  do i = 1, neq1 
+    Kpotass(i) = real(1 - 2*mod(i,2), kind=CUSTOM_REAL)
+  enddo 
+  Kpotass(0) = zero 
+  call scatter_and_assemble3(neq1, Kpotass, xvec)
+  Kpotass = zero
+
+  ! (2) Loop until converged: 
+  do i = 1, HYPERBOLIC_NPITERS
+
+    xmax = maxvec(abs(xvec))
+
+    ! Compute action of K on xvec - answer stored in Kpot 
+    call compute_Kphi(xvec)
+
+    ! Create the global Kpot 
+    call scatter_and_assemble3(neq1, Kphi, Kpotass)
+
+
+    ! Divide by mass matrix 
+    Kpotass    = hyp_minv1 * Kpotass
+    Kpotass(0) = 0.0_CUSTOM_REAL
+
+    ! Find maximum value of y 
+    mu = maxvec(abs(Kpotass))
+
+    ! at converge, x is the eigenvector and so 
+    ! in general we should be more careful here because really what we need is 
+    ! the division of the values that are maximum in the abs sense, but with 
+    ! their correct sign (in case lambda is -ve) but in our case all lambda
+    ! should be positive so find to do this
+    lambda_max = dble(mu) / dble(xmax)
+
+    ! new x that isnt assembled 
+    xvec = Kpotass/mu
+    if(myrank.eq.0)then 
+      write(*,*)"iter = ", i, lambda_max
+    endif 
+  enddo ! HYPERBOLIC_NPITERS
+
+
+  ! -- Minimum eigenvalue - shifted system -- 
+  ! Use sigma larger than lambda_max and then 
+  ! Look for eigen of sigma I - M^{-1}K
+
+  sigma = lambda_max*1.1d0
+
+  ! (1) Initialise the xvec as 1, -1, 1 etc
+  ! Here we use a smooth starting value since we are looking for the 
+  ! smoothest mode - dont need to assemble across ranks, already consistent
+  ! since all 1s
+  do i = 1, neq1 
+    xvec(i) = 1.0d0
+  enddo 
+
+  ! ! (2) Loop until converged: 
+  ! do i = 1, HYPERBOLIC_NPITERS
+
+  !   xmax = maxvec(abs(xvec))
+
+  !   ! Compute action of K on xvec - answer stored in Kpot 
+  !   call compute_Kphi(xvec)
+
+  !   ! Create the global Kpot 
+  !   call scatter_and_assemble3(neq1, Kphi, Kpotass)
+
+
+  !   ! Divide by mass matrix 
+  !   Kpotass    = sigma * xvec  -  hyp_minv1 * Kpotass
+  !   Kpotass(0) = 0.0_CUSTOM_REAL
+
+  !   ! Find maximum value of y 
+  !   mu = maxvec(abs(Kpotass))
+
+  !   ! store in lambda_min so not to overwrite lambda_max above
+  !   ! this is lambda max of this shifted system 
+  !   ! we then perform 
+  !   lambda_min = dble(mu) / dble(xmax)
+
+  !   ! new x that isnt assembled 
+  !   xvec = Kpotass/mu
+
+  !   if(myrank.eq.0)then 
+  !     write(*,*)"iter = ", i, lambda_min
+  !   endif 
+  ! enddo ! HYPERBOLIC_NPITERS
+  !lambda_min = sigma - lambda_min
+
+  write(*,*) lambda_max
+
+end subroutine
+
+
+
+subroutine construct_hyp_mass_matrix()
+  ! Creates the mass matrix
   ! for the hyperbolic SIEM system for all regions of domain
 
   use constants, only: IREGION_INNER_CORE, IREGION_OUTER_CORE, & 
@@ -365,6 +628,7 @@ subroutine regional_hyp_mass_att(iregion, nelem, ngll, nglob, reg_minv, &
   call gll_quadrature(NDIM, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NGLLCUBE_INF, &
    gll_points, gll_weights, lagrange_gll, dlagrange_gll)
 
+  hprime(:,:) = real(dlagrange_gll(1,1:NGLLX_INF,1:NGLLX_INF), kind=CUSTOM_REAL)
 
 
   ! Loop over elements: 
@@ -443,7 +707,6 @@ end subroutine
 subroutine cleanup_local_massatt_arrays()
   ! deallocates regional arrays no longer required
     implicit none 
-    
     deallocate(hyp_minv_ic, hyp_minv_oc, hyp_minv_cm)
     if(ADD_TRINF)deallocate(hyp_minv_trinf)
 end subroutine
@@ -457,7 +720,6 @@ subroutine hyperbolic_solve()
   ! this single elastic timestep 
   use siem_poisson, only: compute_poisson_load3
   use specfem_par_full_gravity, only: gravload1
-  use siem_solver_mpi, only: scatter_and_assemble3, interpolate3to5
 
   implicit none 
 
@@ -498,7 +760,7 @@ subroutine hyperbolic_solve()
     ! ------------------------------------------------------------------
     ! Current RHS is combo of old and new load depending on timestep
     ! force = iter_frac*gravload1 + (1.0d0-iter_frac) * stored_RHS1
-    call compute_Kphi()
+    call compute_Kphi(pgrav1)
 
     ! Compute the force (RHS)
     ! cg^2 x (F - Kphi ) -- store it in Kphi for ease of use 
@@ -509,7 +771,7 @@ subroutine hyperbolic_solve()
     ! This thing has not been assembled over MPI
     ! Scatter this 'global' thing regionally, then assemble over MPI, then 
     ! gather globally
-    ! We will use the gathered global array to get acceleration by diviidng
+    ! We will use the gathered global array to get acceleration by dividing
     ! by mass matrix, hence use pgrav1_acc as the global array for RHS 
     call scatter_and_assemble3(neq1, Kphi, pgrav1_acc)
 
@@ -525,10 +787,8 @@ subroutine hyperbolic_solve()
     pgrav1_acc(0)  = 0.0_CUSTOM_REAL
   enddo ! end of substeps
 
-
   ! Store the load for the next time: 
   stored_RHS1(:) = gravload1(:)
-
 
   ! We now have the updated pgrav, we need to pass it back to the regional
   ! arrays for coupling to the elastic system. We also require it at 5 GLL 
@@ -568,34 +828,36 @@ end subroutine
 
 
 
-subroutine compute_Kphi()
+subroutine compute_Kphi(phi)
   ! Computes the local matrix vector product K\phi for all regions 
   ! and assembles globally the resulting vector (kphi)
-
+  ! Because this gets re-used in the power iters, we will also 
+  ! pass phi which is pgrav1 for the actual timestepping but is a different
+  ! vector for get_max_MinvK_eigen
   implicit none 
 
+  real(kind=CUSTOM_REAL) :: phi(0:neq1)
+
+  ! local
   integer :: i_elmt
   integer :: inode_inf(NGLLCUBE_INF), igdof_inf(NGLLCUBE_INF)
 
   ! For each region, we compute the stiffness * phi vectot 
   ! Inner core
-  call compute_Kphi_region(NGLOB_INNER_CORE, NSPEC_INNER_CORE, nnode_ic1, gdof_ic1, inode_elmt_ic1, & 
-                           Kphi_ic, ibool_inner_core,  xstore_inner_core, ystore_inner_core, zstore_inner_core, .true.)
+  call compute_Kphi_region(phi, xifac_ic, NSPEC_INNER_CORE, nnode_ic1, gdof_ic1, inode_elmt_ic1, & 
+                           Kphi_ic, .true.)
 
   ! Outer core
-  call compute_Kphi_region(NGLOB_OUTER_CORE, NSPEC_OUTER_CORE, nnode_oc1, gdof_oc1, inode_elmt_oc1, & 
-                          Kphi_oc, ibool_outer_core, & 
-                               xstore_outer_core, ystore_outer_core, zstore_outer_core, .false.)
+  call compute_Kphi_region(phi, xifac_oc, NSPEC_OUTER_CORE, nnode_oc1, gdof_oc1, inode_elmt_oc1, & 
+                          Kphi_oc, .false.)
 
   ! Crust mantle 
-  call compute_Kphi_region(NGLOB_CRUST_MANTLE, NSPEC_CRUST_MANTLE, nnode_cm1, gdof_cm1, inode_elmt_cm1, & 
-                           Kphi_cm, ibool_crust_mantle, & 
-                               xstore_crust_mantle, ystore_crust_mantle, zstore_crust_mantle, .false.)
+  call compute_Kphi_region(phi, XiFac_cm, NSPEC_CRUST_MANTLE, nnode_cm1, gdof_cm1, inode_elmt_cm1, & 
+                           Kphi_cm, .false.)
 
   if (ADD_TRINF) then
-    call compute_Kphi_region(NGLOB_TRINFINITE, NSPEC_TRINFINITE, nnode_trinf1, gdof_trinf1, inode_elmt_trinf1, & 
-                            Kphi_trinf, ibool_trinfinite, & 
-                               xstore_trinfinite, ystore_trinfinite, zstore_trinfinite, .false.)
+    call compute_Kphi_region(phi, XiFac_trinf,  NSPEC_TRINFINITE, nnode_trinf1, gdof_trinf1, inode_elmt_trinf1, & 
+                            Kphi_trinf, .false.)
   endif 
 
   ! Infinite elements 
@@ -605,7 +867,7 @@ subroutine compute_Kphi()
   do i_elmt = 1, NSPEC_INFINITE
     inode_inf(:) = inode_elmt_inf1(:,i_elmt)
     igdof_inf(:) = gdof_inf1(inode_inf(:))
-    Kphi_inf(inode_inf(:)) = Kphi_inf(inode_inf(:)) + matmul(storekmat_infinite1(:,:,i_elmt), pgrav1(igdof_inf))
+    Kphi_inf(inode_inf(:)) = Kphi_inf(inode_inf(:)) + matmul(storekmat_infinite1(:,:,i_elmt), phi(igdof_inf))
   enddo
 
   
@@ -640,153 +902,95 @@ end subroutine
 
 
 
-subroutine compute_Kphi_region(nglob, nelem, nnode1, reg_gdof1, inode_elmt1, Kphi_reg, ibool, & 
-                               xstore, ystore, zstore, isInnerCore)
+subroutine compute_Kphi_region(phi, xireg, nelem, nnode1, reg_gdof1, inode_elmt1, Kphi_reg, & 
+                               isInnerCore)
   ! Computes the local matrix vector product K\phi for given region
 
-  use siem_gll_library, only: NGNOD_INF, zwgljd, dshape_function_hex8, gll_quadrature, kdble
-  use siem_math_library, only: determinant,invert
+  use siem_gll_library, only: NGNOD_INF
   use specfem_par_innercore, only: idoubling_inner_core
   use constants, only: IFLAG_IN_FICTITIOUS_CUBE
 
   implicit none 
 
-  integer, intent(in)    :: nelem, nnode1, nglob
+  integer, intent(in)    :: nelem, nnode1
   integer, intent(in)    :: inode_elmt1(NGLLCUBE_INF, nelem) 
   integer, intent(in)    :: reg_gdof1(nnode1) 
-  integer,intent(in)     :: ibool(NGLLX,NGLLY,NGLLZ,nelem)
-    real(kind=CUSTOM_REAL),intent(in) :: xstore(nglob), ystore(nglob), zstore(nglob)
   real(kind=CUSTOM_REAL) :: Kphi_reg(nnode1)
   logical :: isInnerCore
+  real(kind=CUSTOM_REAL) :: phi(0:neq1)
+  real(kind=CUSTOM_REAL) :: Xireg(6, NGLLX_INF, NGLLY_INF, NGLLZ_INF, nelem)
 
   ! local 
-  integer :: i,j,k,l,p,q,i_elmt, igll, comp, sig, tau, nu
+  integer :: i,j,k,p,q,i_elmt,igll
   integer :: inode(NGLLCUBE_INF)
-  real(kind=CUSTOM_REAL) :: jacloc(NDIM, NDIM)
   real(kind=CUSTOM_REAL) :: philoc(NGLLX_INF,NGLLY_INF,NGLLZ_INF)
   real(kind=CUSTOM_REAL) :: local_val(NGLLX_INF,NGLLY_INF,NGLLZ_INF)
-  real(kind=CUSTOM_REAL) :: detjac(NGLLX_INF, NGLLY_INF, NGLLZ_INF)
-  real(kind=kdble) :: gll_weights(NGLLCUBE_INF), gll_points(NDIM,NGLLCUBE_INF)
-  real(kind=kdble) :: xigll1(NGLLX_INF),wxgll1(NGLLX_INF)
-  real(kind=kdble) :: Pikl(NDIM, NGLLX_INF, NGLLY_INF, NGLLZ_INF)
-  real(kind=kdble) :: etagll1(NGLLY_INF),wygll1(NGLLY_INF)
-  real(kind=kdble) :: zetagll1(NGLLZ_INF),wzgll1(NGLLZ_INF)
-  real(kind=kdble) :: dshape_hex8(NDIM,NGNOD_INF,NGLLCUBE_INF)
-  real(kind=kdble) :: dlagrange_gll(NDIM,NGLLCUBE_INF,NGLLCUBE_INF), hprime(NGLLX_INF,NGLLX_INF)
-  real(kind=kdble) :: lagrange_gll(NGLLCUBE_INF,NGLLCUBE_INF)
-  integer :: ignod(NGNOD_INF)
-
-
-  real(kind=CUSTOM_REAL) :: coord(NGNOD_INF,NDIM),jac(NDIM,NDIM, NGLLX_INF, NGLLY_INF, NGLLZ_INF)
+  real(kind=CUSTOM_REAL) :: Pijk(NDIM, NGLLX_INF, NGLLY_INF, NGLLZ_INF)
+  real(kind=CUSTOM_REAL) :: tmp(3)
 
   ! TODO: This only works for NGLLZ_INF = NGLLX_INF = NGLLY_INF
-
-
-  ! Get the lagrange in each direction at GLLs 
-  call zwgljd(xigll1,   wxgll1, NGLLX_INF, real(GAUSSALPHA, 8), real(GAUSSBETA,8))
-  call zwgljd(etagll1,  wygll1, NGLLY_INF, real(GAUSSALPHA, 8), real(GAUSSBETA,8))
-  call zwgljd(zetagll1, wzgll1, NGLLZ_INF, real(GAUSSALPHA, 8), real(GAUSSBETA,8))
-
-
-  ! get derivatives of shape functions for 8-noded hex
- call dshape_function_hex8(NDIM,NGNOD_INF,NGLLX_INF,NGLLY_INF,NGLLZ_INF,NGLLCUBE_INF, &
-                            xigll1,etagll1,zetagll1,dshape_hex8)
-
-  ! Get the weights
-  call gll_quadrature(NDIM,NGLLX_INF,NGLLY_INF,NGLLZ_INF,NGLLCUBE_INF,gll_points,gll_weights, &
-                      lagrange_gll,dlagrange_gll)
-
-  hprime(:,:) = real(dlagrange_gll(1,1:NGLLX_INF,1:NGLLX_INF), kind=CUSTOM_REAL)
-
 
   Kphi_reg(:) = zero 
 
   do i_elmt = 1, nelem
-
 
     ! skip the duplicated/fictional IC elements
     if (isInnerCore) then
       if (idoubling_inner_core(i_elmt) == IFLAG_IN_FICTITIOUS_CUBE) cycle
     endif
 
-
+    !-------- Scatter the global phi to the elemental level ------------
     inode(:) = inode_elmt1(:,i_elmt)
-
-
-    ! Scatter the global phi to the elemental level 
     do k = 1,NGLLZ_INF
       do j = 1,NGLLY_INF
         do i = 1,NGLLX_INF
-          philoc(i,j,k) = pgrav1(reg_gdof1(inode(NGLLX_INF*NGLLY_INF*(k-1) + & 
+          philoc(i,j,k) = phi(reg_gdof1(inode(NGLLX_INF*NGLLY_INF*(k-1) + & 
                                        NGLLX_INF*(j-1) + i)))
         enddo
       enddo
     enddo
 
-    ! now compute the matrix vector product 
-
-    ! Get coords of the element corners
-    ignod(1) = ibool(1,1,1,i_elmt);             ignod(2) = ibool(NGLLX,1,1,i_elmt)
-    ignod(3) = ibool(NGLLX,NGLLY,1,i_elmt);     ignod(4) = ibool(1,NGLLY,1,i_elmt)
-    ignod(5) = ibool(1,1,NGLLZ,i_elmt);         ignod(6) = ibool(NGLLX,1,NGLLZ,i_elmt)
-    ignod(7) = ibool(NGLLX,NGLLY,NGLLZ,i_elmt); ignod(8) = ibool(1,NGLLY,NGLLZ,i_elmt)
-    coord(:,1) = xstore(ignod)
-    coord(:,2) = ystore(ignod)
-    coord(:,3) = zstore(ignod)
-
-    ! Compute jacobian for each gll in the element: 
-    do l = 1,NGLLZ_INF
-      do k = 1,NGLLY_INF
-        do i = 1,NGLLX_INF
-          igll = NGLLX_INF*NGLLY_INF*(l-1) + NGLLX_INF*(k-1) + i
-          jacloc = real(matmul(dshape_hex8(:,:,igll), coord), kind=CUSTOM_REAL)
-          detjac(i,k,l) = determinant(jacloc)
-          call invert(jacloc)
-          jac(:,:, i,k,l) = jacloc 
-        enddo
+    !------------ now compute the matrix vector product  ------------
+    ! reinitialise for each element
+    local_val = 0.0_CUSTOM_REAL
+    ! Loop sum over p 
+    do k = 1,NGLLZ_INF
+      do j = 1,NGLLY_INF
+        do i = 1,NGLLX_INF          
+          tmp = zero
+          do p = 1, NGLLX_INF
+              tmp(1) =  tmp(1) + philoc(p,j,k)*hprime(i,p)
+              tmp(2) =  tmp(2) + philoc(i,p,k)*hprime(j,p)
+              tmp(3) =  tmp(3) + philoc(i,j,p)*hprime(k,p)
+          enddo 
+          Pijk(1,i,j,k) = Xireg(1,i,j,k,i_elmt)*tmp(1) + & 
+                          Xireg(4,i,j,k,i_elmt)*tmp(2) + & 
+                          Xireg(5,i,j,k,i_elmt)*tmp(3)
+          Pijk(2,i,j,k) = Xireg(4,i,j,k,i_elmt)*tmp(1) + & 
+                          Xireg(2,i,j,k,i_elmt)*tmp(2) + & 
+                          Xireg(6,i,j,k,i_elmt)*tmp(3)
+          Pijk(3,i,j,k) = Xireg(5,i,j,k,i_elmt)*tmp(1) + & 
+                          Xireg(6,i,j,k,i_elmt)*tmp(2) + & 
+                          Xireg(3,i,j,k,i_elmt)*tmp(3)
+        enddo 
       enddo 
     enddo 
 
-    ! reinitialise for each element
-    local_val = 0.0_CUSTOM_REAL
+    ! Now combine to make local values Kphi: 
+    do k = 1,NGLLZ_INF
+      do j = 1,NGLLY_INF
+        do i = 1,NGLLX_INF
+          do q=1,NGLLX_INF
+            local_val(i,j,k) = local_val(i,j,k)           + & 
+                               Pijk(1,q,j,k)*hprime(q,i)  + & 
+                               Pijk(2,i,q,k)*hprime(q,j)  + & 
+                               Pijk(3,i,j,q)*hprime(q,k)  
+          enddo
+        enddo 
+      enddo 
+    enddo 
 
-    ! Compute intermediate values 
-    Pikl = zero 
-    do comp = 1, NDIM
-      do l = 1,NGLLZ_INF
-        do k = 1,NGLLY_INF
-          do i = 1,NGLLX_INF
-            do p = 1, NGLLZ_INF
-              Pikl(comp, i, k, l) = Pikl(comp,i, k, l)  + philoc(p,k,l) * jac(comp, 1, i,k,l) * hprime(i,p) &
-                                                        + philoc(i,p,l) * jac(comp, 2, i,k,l) * hprime(k,p) & 
-                                                        + philoc(i,k,p) * jac(comp, 3, i,k,l) * hprime(l,p)
-            enddo ! p
-          enddo ! i
-        enddo !k
-      enddo! l
-    enddo !icomp
-
-    ! Now compute actual element contributions
-    local_val = zero 
-    do nu = 1,NGLLZ_INF
-      do tau = 1,NGLLY_INF
-        do sig = 1,NGLLX_INF
-          do comp = 1, NDIM
-          do q = 1, NGLLX_INF
-          local_val(sig,tau,nu) = local_val(sig,tau,nu) +  & 
-            (Pikl(comp, q, tau, nu)*hprime(q,sig)*jac(comp, 1, q, tau, nu) *                    & 
-              detjac(q,tau,nu)*gll_weights(NGLLX_INF*NGLLY_INF*(nu-1) + NGLLX_INF*(tau-1) + q)) & 
-          + (Pikl(comp, sig, q, nu)*hprime(q,tau)*jac(comp, 2, sig, q, nu) *                    &
-              detjac(sig,q,nu)*gll_weights(NGLLX_INF*NGLLY_INF*(nu-1) + NGLLX_INF*(q-1) + sig)) &  
-          + (Pikl(comp, sig, tau, q)*hprime(q,nu)*jac(comp, 3, sig, tau, q) *                   &
-              detjac(sig,tau,q)*gll_weights(NGLLX_INF*NGLLY_INF*(q-1) + NGLLX_INF*(tau-1) + sig))
-          enddo 
-          enddo ! comp
-        enddo !sig
-      enddo ! tau
-    enddo ! nu
-  
-    ! gather (assemble back over elements for the region)
+    !------------ gather (assemble elements for the region) ------------
     do k = 1,NGLLZ_INF
       do j = 1,NGLLY_INF
         do i = 1,NGLLX_INF
@@ -795,10 +999,7 @@ subroutine compute_Kphi_region(nglob, nelem, nnode1, reg_gdof1, inode_elmt1, Kph
         enddo
       enddo
     enddo
-
-
   enddo !nelem
-
 
 end subroutine
 
