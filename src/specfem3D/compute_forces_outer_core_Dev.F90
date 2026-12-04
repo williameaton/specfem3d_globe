@@ -73,8 +73,7 @@
 #endif
 
   ! full gravity
-  use specfem_par_full_gravity, only: &
-    gravity_rho_g_over_kappa => gravity_rho_g_over_kappa_outer_core
+  use specfem_par_full_gravity, only:   rho_over_kappa_outer_core
 
   implicit none
 
@@ -165,7 +164,7 @@
 !$OMP SHARED( deriv, &
 !$OMP num_elements, phase_ispec_inner, iphase, ibool, &
 !$OMP displfluid, accelfluid, &
-!$OMP gravity_pre_store, gravity_rho_g_over_kappa, pgrav_outer_core, &
+!$OMP gravity_pre_store, rho_over_kappa_outer_core, pgrav_outer_core, &
 !$OMP deltat, two_omega_earth, timeval, &
 !$OMP A_array_rotation, B_array_rotation, &
 !$OMP A_array_rotation_lddrk, B_array_rotation_lddrk, &
@@ -458,7 +457,7 @@
         ! full gravity contribution
         if (FULL_GRAVITY_VAL .and. .not. DISCARD_GCONTRIB) then
           gravity_term = gravity_term &
-              - gravity_rho_g_over_kappa(iglob) * jacobianl * wgll_cube(INDEX_IJK) * pgrav_outer_core(iglob)
+              - rho_over_kappa_outer_core(iglob) * jacobianl * wgll_cube(INDEX_IJK) * pgrav_outer_core(iglob)
         endif
 
         ! divergence of displacement field with gravity on

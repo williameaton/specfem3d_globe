@@ -906,7 +906,6 @@ subroutine compute_Kphi_region(phi, xireg, nelem, nnode1, reg_gdof1, inode_elmt1
                                isInnerCore)
   ! Computes the local matrix vector product K\phi for given region
 
-  use siem_gll_library, only: NGNOD_INF
   use specfem_par_innercore, only: idoubling_inner_core
   use constants, only: IFLAG_IN_FICTITIOUS_CUBE
 

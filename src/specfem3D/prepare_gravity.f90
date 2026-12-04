@@ -76,6 +76,9 @@
   ! debugging
   logical, parameter :: DEBUG = .false.
 
+  ! tmp
+  double precision,dimension(:),allocatable :: rho_over_kappa_fluid
+
   ! minimum radius in inner core (to avoid zero radius)
   double precision, parameter :: MINIMUM_RADIUS_INNER_CORE = 100.d0 ! in m
 
@@ -90,13 +93,16 @@
            minus_deriv_gravity_table(NRAD_GRAVITY), &
            density_table(NRAD_GRAVITY), &
            d_ln_density_dr_table(NRAD_GRAVITY), &
-           minus_rho_g_over_kappa_fluid(NRAD_GRAVITY),stat=ier)
+           minus_rho_g_over_kappa_fluid(NRAD_GRAVITY),&
+           rho_over_kappa_fluid(NRAD_GRAVITY), &
+           stat=ier)
   if (ier /= 0) stop 'Error allocating gravity arrays'
   minus_gravity_table(:) = 0.d0
   minus_deriv_gravity_table(:) = 0.d0
   density_table(:) = 0.d0
   d_ln_density_dr_table(:) = 0.d0
   minus_rho_g_over_kappa_fluid(:) = 0.d0
+  rho_over_kappa_fluid(:) = 0.0d0
 
   ! outer core
   ! to hold pre-computed vectors (different between gravity or no gravity case)
@@ -106,9 +112,9 @@
 
   ! for full gravity
   if (FULL_GRAVITY_VAL) then
-    allocate(gravity_rho_g_over_kappa_outer_core(NGLOB_OUTER_CORE),stat=ier)
-    if (ier /= 0) stop 'Error allocating gravity_rho_g_over_kappa_outer_core array'
-    gravity_rho_g_over_kappa_outer_core(:) = 0._CUSTOM_REAL
+    allocate(rho_over_kappa_outer_core(NGLOB_OUTER_CORE),stat=ier)
+    if (ier /= 0) stop 'Error allocating rho_over_kappa_outer_core array'
+    rho_over_kappa_outer_core(:) = 0._CUSTOM_REAL
   endif
 
   ! helper arrays
@@ -208,6 +214,7 @@
       minus_deriv_gravity_table(int_radius) = - dg
       density_table(int_radius) = rho
       minus_rho_g_over_kappa_fluid(int_radius) = - g / vp**2     ! for fluid: vp**2 = kappa/rho
+      rho_over_kappa_fluid(int_radius) = 1.0d0/vp**2 
 
       ! for full gravity
       if (FULL_GRAVITY_VAL) then
@@ -267,6 +274,7 @@
         endif
         ! stays with fluid properties
         minus_rho_g_over_kappa_fluid(int_radius) = minus_rho_g_over_kappa_fluid(index_fluid)
+        rho_over_kappa_fluid(int_radius)         = rho_over_kappa_fluid(index_fluid)
       endif
 
       ! lower limit for fluid core
@@ -282,6 +290,7 @@
         endif
         ! stays with fluid properties
         minus_rho_g_over_kappa_fluid(int_radius) = minus_rho_g_over_kappa_fluid(index_fluid)
+        rho_over_kappa_fluid(int_radius)         = rho_over_kappa_fluid(index_fluid)
       endif
     enddo
 
@@ -344,7 +353,10 @@
       ! for full gravity contribution in compute forces
       if (FULL_GRAVITY_VAL) then
         ! store factor rho_g_over_kappa
-        gravity_rho_g_over_kappa_outer_core(iglob) = real(fac,kind=CUSTOM_REAL)
+        ! previously this had an extra -g in it for 2023 GJI paper
+        ! but benchmarks likely didnt pick it up for time runs on order
+        ! of hours.
+        rho_over_kappa_outer_core(iglob) = real(rho_over_kappa_fluid(int_radius),kind=CUSTOM_REAL)
 
         ! gravity kernels need g values and grad(g)
         ! outer core kernel not implemented yet...
@@ -770,6 +782,8 @@
              gravity_H_inner_core(6,1),stat=ier)
     if (ier /= 0) stop 'Error allocating gravity arrays for inner core'
   endif
+
+  deallocate(rho_over_kappa_fluid)
 
   ! synchronizes processes
   call synchronize_all()

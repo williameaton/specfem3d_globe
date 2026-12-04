@@ -52,8 +52,7 @@
     nspec_inner => nspec_inner_outer_core
 
   ! full gravity
-  use specfem_par_full_gravity, only: &
-    gravity_rho_g_over_kappa => gravity_rho_g_over_kappa_outer_core
+  use specfem_par_full_gravity, only: rho_over_kappa_outer_core
 
   implicit none
 
@@ -261,7 +260,7 @@
             ! full gravity contribution
             if (FULL_GRAVITY_VAL .and. .not. DISCARD_GCONTRIB) then
               gravity_term(i,j,k) = gravity_term(i,j,k) &
-                    - gravity_rho_g_over_kappa(iglob) * jacobianl * wgll_cube(i,j,k) * pgrav_outer_core(iglob)
+                    - rho_over_kappa_outer_core(iglob) * jacobianl * wgll_cube(i,j,k) * pgrav_outer_core(iglob)
             endif
 
             ! divergence of displacement field with gravity on
