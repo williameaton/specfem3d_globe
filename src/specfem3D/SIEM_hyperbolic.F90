@@ -30,7 +30,7 @@ module siem_hyperbolic
   use siem_gll_library, only:  kdble
 
   use constants, only: myrank, CUSTOM_REAL, NDIM, GAUSSALPHA, GAUSSBETA, &
-                       ADD_TRINF, IMAIN, HYPERBOLIC_CFL
+                       ADD_TRINF, IMAIN, HYPERBOLIC_CFL, HYPERBOLIC_MIN_FREQ_HZ
 
   use constants, only: NGLLX,NGLLY,NGLLZ,NGLLCUBE ! SEM elmts
   use constants, only: NGLLX_INF,NGLLY_INF, &     ! Inf elmts
@@ -97,7 +97,7 @@ subroutine hyperbolic_prepare()
     ! local params: 
     integer :: ier
 
-    real(kind=CUSTOM_REAL) :: cg, eigen_max, vp_max
+    real(kind=CUSTOM_REAL) :: cg, eigen_max, vp_max, lambda_min_sqrt
 
     ! Hyperbolic form is damped/attenuating so we will need a 
     ! Komatitsch 2016 style treatment if doing adjoint simulations
@@ -138,7 +138,6 @@ subroutine hyperbolic_prepare()
     ! Construct mass matrices
     ! This must be done first because it gets used in get_extrema_MinvK_eigen
     call construct_hyp_mass_matrix()
-
     call prepare_Kphi_routine()
 
 
@@ -152,6 +151,7 @@ subroutine hyperbolic_prepare()
     ! we could find this absolutely but for now approximate (with some buffer)
     vp_max = 15000.0d0 /scale_veloc
     cg = HYPERBOLIC_Vg_FAC * vp_max
+    cg2 = cg*cg
 
     ! We can write the stable dt < 2 /omega_max (Hughes FEM book)
     ! and we found lambda = \omega^2 + i omega xi/mu 
@@ -163,11 +163,11 @@ subroutine hyperbolic_prepare()
     hyp_dt = HYPERBOLIC_CFL * 2.d0 / (cg * dsqrt(1.1d0 * eigen_max))
 
     ! Determine the hyperbolic material parameters:
-    ! cg  = velocity of the pgrav waves
-    ! chi = gravity damping factor 
-    ! Compute stable timestep 
-    chi = HYPERBOLIC_CHI 
+    ! estimate lambda_min and get chi for critical damping at lambda_min 
+    lambda_min_sqrt = cg * (TWO_PI * HYPERBOLIC_MIN_FREQ_HZ * scale_t / vp_max )
+    chi = two * lambda_min_sqrt
 
+    ! Check the stability bounds and estimate error: 
     ! nhypiters might not exactly hit the DT 
     ! once we have nhypiters we should recalc
     ! the hyp_dt so it lines up exactly 
@@ -187,18 +187,43 @@ subroutine hyperbolic_prepare()
     hyp_half_dt = hyp_dt / 2.0_CUSTOM_REAL
     hyp_half_dt2 = hyp_dt * hyp_half_dt
 
-    cg2 = cg*cg
 
+    ! Prepare GPU setup  
+    if(GPU_MODE)then 
+      call hyperbolic_prepare_gpu()
+    endif 
 
 
 end subroutine 
 
 
 
+
+subroutine hyperbolic_prepare_gpu()
+  implicit none 
+  
+  ! Global stuff
+  call hyp_gpu_prepare_global(neq1, hyp_minv1)
+
+  ! Simulation params like chi, cg, dt
+  call hyp_gpu_set_scalars(real(chi, kind=CUSTOM_REAL), cg2, hyp_dt, nhypiters)
+
+  ! Setup the regional arrays
+  call hyp_gpu_prepare_region(1, nnode_ic1, NSPEC_INNER_CORE,   xifac_ic)
+  call hyp_gpu_prepare_region(2, nnode_oc1, NSPEC_OUTER_CORE,   xifac_oc)
+  call hyp_gpu_prepare_region(3, nnode_cm1, NSPEC_CRUST_MANTLE, xifac_cm)
+  if(ADD_TRINF)then 
+    call hyp_gpu_prepare_region(4, nnode_trinf1, NSPEC_TRINFINITE, xifac_trinf)
+  endif 
+
+end subroutine
+
+
+
+
 subroutine prepare_Kphi_routine()
   ! Some parts of the Kphi calculation can be pre-calculated 
   ! in my notation this matrix (symmetric) is capital Xi 
-  
   implicit none 
   allocate(XiFac_ic(6, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NSPEC_INNER_CORE), &
            XiFac_oc(6, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NSPEC_OUTER_CORE), &
@@ -214,8 +239,6 @@ subroutine prepare_Kphi_routine()
                       ystore_crust_mantle, zstore_crust_mantle, & 
                       NSPEC_CRUST_MANTLE, NGLOB_CRUST_MANTLE)
 
-
-        
   if (ADD_TRINF)then 
       allocate(XiFac_trinf(6, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NSPEC_TRINFINITE)) 
       call regional_XiFac(XiFac_trinf, ibool_trinfinite, xstore_trinfinite,&
@@ -326,7 +349,6 @@ subroutine get_extrema_MinvK_eigen(lambda_max)
   real(kind=CUSTOM_REAL) :: xvec(0:neq1), Kpotass(0:neq1)
   real(kind=CUSTOM_REAL) :: mu, xmax, lambda_max, sigma
   
-  write(*,*)"Searching for eigens..."
 
   ! (1) Initialise the xvec as 1, -1, 1 etc
   ! We will assemble this xvec across ranks. To avoid an extra array
@@ -367,9 +389,6 @@ subroutine get_extrema_MinvK_eigen(lambda_max)
 
     ! new x that isnt assembled 
     xvec = Kpotass/mu
-    if(myrank.eq.0)then 
-      write(*,*)"iter = ", i, lambda_max
-    endif 
   enddo ! HYPERBOLIC_NPITERS
 
 
@@ -420,8 +439,9 @@ subroutine get_extrema_MinvK_eigen(lambda_max)
   ! enddo ! HYPERBOLIC_NPITERS
   !lambda_min = sigma - lambda_min
 
-  write(*,*) lambda_max
-
+  if(myrank.eq.0)then
+    write(*,*)"Hyperbolic max lambda: ", lambda_max
+  endif 
 end subroutine
 
 
@@ -435,7 +455,7 @@ subroutine construct_hyp_mass_matrix()
   
   implicit none 
   integer :: i 
-  real(kind=CUSTOM_REAL) :: infinite_mass
+  real(kind=CUSTOM_REAL) :: infinite_mass, Ksum, Msum, Ksum_all, Msum_all
 
   ! Allocate relevant arrays
   call allocate_mass_matrices()
@@ -552,13 +572,38 @@ subroutine construct_hyp_mass_matrix()
   ! that is a function of r^2 -- i.e. it blows up as r--> infty
   ! I dont think this is an issue for the stiffness matrix since we take
   ! gradients of the Lagrange polys. 
-  infinite_mass  = 2.0d0
+  !infinite_mass  = 2.0d0
+  ! use average M/K diagonal value in the region nearby 
+  Ksum = zero
+  Msum = zero 
+  if(ADD_TRINF)then 
+    ! use top of trinf
+    do i = 1, nnode_trinf1
+      Ksum = Ksum + dprecon1(gdof_trinf1(i))
+      Msum = Msum + hyp_minv1(gdof_trinf1(i))
+    enddo 
+    ! reduce all over all ranks: 
+    call sum_all_all_cr(Ksum, Ksum_all)
+    call sum_all_all_cr(Msum, Msum_all)
+    infinite_mass = Ksum_all/Msum_all
+  else 
+    ! use top of Crust mantle
+    do i = 1, nnode_cm1
+      Ksum = Ksum + dprecon1(gdof_cm1(i))
+      Msum = Msum + hyp_minv1(gdof_cm1(i))
+    enddo 
+    ! reduce all over all ranks: 
+    call sum_all_all_cr(Ksum, Ksum_all)
+    call sum_all_all_cr(Msum, Msum_all)
+    infinite_mass = Msum_all/Ksum_all
+  endif 
+
 
   ! --------- Compute global mass inverse ---------
   do i = 1, neq1
     if (.not.is_finite_node(i))then 
       ! infinite element node 
-      hyp_minv1(i) = infinite_mass 
+      hyp_minv1(i) = infinite_mass * dprecon1(i) ! scaled version of Klocal
     endif
 
     if (hyp_minv1(i) <= 0.0_CUSTOM_REAL) then 
@@ -573,8 +618,6 @@ subroutine construct_hyp_mass_matrix()
 
   write(*,*)"Finished constructing hyperbolic mass on ", myrank
 end 
-
-
 
 
 subroutine regional_hyp_mass_att(iregion, nelem, ngll, nglob, reg_minv, & 

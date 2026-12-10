@@ -28,7 +28,7 @@
 
   subroutine SIEM_solve_poisson()
 
-  use specfem_par, only: SIMULATION_TYPE, POISSON_SOLVER
+  use specfem_par, only: SIMULATION_TYPE, POISSON_SOLVER, GPU_MODE
   use constants, only: ISOLVER_HYPERBOLIC
   use siem_hyperbolic, only: hyperbolic_solve
 
@@ -36,7 +36,11 @@
   
   if (POISSON_SOLVER == ISOLVER_HYPERBOLIC) then
     ! only forward for now
-      call hyperbolic_solve()
+      if(GPU_MODE)then 
+        call hyp_gpu_solve()
+      else 
+        call hyperbolic_solve()
+      endif
   else 
     ! explicit solver 
     ! forward wavefield

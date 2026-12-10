@@ -46,6 +46,7 @@ gpu_specfem3D_OBJECTS = \
 	$O/compute_forces_inner_core_gpu.o \
 	$O/compute_forces_outer_core_gpu.o \
 	$O/compute_kernels_gpu.o \
+	$O/siem_hyperbolic_gpu.o \
 	$O/compute_seismograms_gpu.o \
 	$O/compute_stacey_acoustic_gpu.o \
 	$O/compute_stacey_elastic_gpu.o \
