@@ -222,23 +222,16 @@ subroutine hyperbolic_prepare_gpu()
   endif
 
   ! RHS stuff 
-  ! for the load, we need some extra arrays which store: 
-  ! (1) ibool5 -- this is the the ibool value of the GLL5 arrays for the 
-  !               27 level-1 nodes. E.g. we store (27, nelemts) where each
-  !               has the global dof value from the 5gll 
-  ! (2) ibool3  -- this holds the ibool in the level1 arrays 
-  ! (3) BigXi   -- this is the del Xi_i / del x_j (inv jacobian) at each
-  !               gll point (igll, j, i, elemtn)
   ! Inner core
-  call prepare_load_gpu(1, NSPEC_INNER_CORE, NGLOB_INNER_CORE, ibool_inner_core, &
+  call prepare_RHS_gpu(1, NSPEC_INNER_CORE, NGLOB_INNER_CORE, ibool_inner_core, &
                         xstore_inner_core, ystore_inner_core, zstore_inner_core, &
                         nnode_ic1, inode_elmt_ic1, gdof_ic1)
   ! Outer core
-  call prepare_load_gpu(2, NSPEC_OUTER_CORE, NGLOB_OUTER_CORE, ibool_outer_core, &
+  call prepare_RHS_gpu(2, NSPEC_OUTER_CORE, NGLOB_OUTER_CORE, ibool_outer_core, &
                         xstore_outer_core, ystore_outer_core, zstore_outer_core, &
                         nnode_oc1, inode_elmt_oc1, gdof_oc1)
   ! Crust mantle
-  call prepare_load_gpu(3, NSPEC_CRUST_MANTLE, NGLOB_CRUST_MANTLE, ibool_crust_mantle, &
+  call prepare_RHS_gpu(3, NSPEC_CRUST_MANTLE, NGLOB_CRUST_MANTLE, ibool_crust_mantle, &
                         xstore_crust_mantle, ystore_crust_mantle, zstore_crust_mantle, &
                         nnode_cm1, inode_elmt_cm1, gdof_cm1)
 
@@ -246,17 +239,15 @@ end subroutine
 
 
 
-subroutine prepare_load_gpu(ireg, nelem, nglob, ibool, xstore, ystore, zstore, &
+subroutine prepare_RHS_gpu(ireg, nelem, nglob, ibool, xstore, ystore, zstore, &
                             nnode1, inode_elmt1, gdof1)
-  ! Per-point data for the GPU solid Poisson load, the sum-factorised form of
-  ! poisson_load_solid3FAST. For each level-1 point i (i fastest) of each element:
-  !   idispl(i,e)     0-based iglob of the coincident NGLL=5 node (displacement)
-  !   igdof(i,e)      global level-1 equation number, 0 = node at infinity
-  !   dxidx(i,d,k,e)  dxi_k/dx_d, the inverse Jacobian
-  ! rho*detJ*w is storerhojw_*1, already sent by hyp_gpu_prepare_region.
-  ! The Jacobian is built exactly as in SIEM_prepare_solver_preintegrate3, so
-  ! dxidx times dlagrange_gll1 reproduces storederiv_*1.
-  ! ireg uses the GPU ids (1 = IC, 3 = CM), not IREGION_*.
+  ! for the load, we need some extra arrays which store: 
+  ! (1) ibool5 -- this is the the ibool value of the GLL5 arrays for the 
+  !               27 level-1 nodes. E.g. we store (27, nelemts) where each
+  !               has the global dof value from the 5gll 
+  ! (2) ibool3  -- this holds the ibool in the level1 arrays 
+  ! (3) BigXi   -- this is the del Xi_i / del x_j (inv jacobian) at each
+  !               gll point (igll, j, i, elemtn)
   use constants, only: IFLAG_IN_FICTITIOUS_CUBE
   use siem_gll_library, only: NGNOD_INF, zwgljd, dshape_function_hex8
   use siem_math_library, only: invert
@@ -317,7 +308,7 @@ subroutine prepare_load_gpu(ireg, nelem, nglob, ibool, xstore, ystore, zstore, &
     enddo
   enddo
 
-  call hyp_gpu_prepare_load(ireg, nelem, ibool5, ibool3, BigXi)
+  call hyp_gpu_prepare_rhs(ireg, nelem, ibool5, ibool3, BigXi)
 
   deallocate(ibool5, ibool3, BigXi)
 

@@ -51,9 +51,9 @@ typedef struct {
 
     // Poisson load (solid regions), from hyp_gpu_prepare_load
     int           has_load;
-    gpu_int_mem   d_load_idispl;  // (27, nelem) 0-based iglob of the NGLL=5 node
-    gpu_int_mem   d_load_igdof;   // (27, nelem) global level-1 equation
-    gpu_realw_mem d_load_dxidx;   // (27, 3 d, 3 k, nelem) dxi_k/dx_d
+    gpu_int_mem   d_load_ibool5;   // (27, nelem) 0-based iglob of the NGLL=5 node
+    gpu_int_mem   d_load_ibool3;   // (27, nelem) global level-1 equation
+    gpu_realw_mem d_load_BigXi;    // (27, 3 d, 3 k, nelem) dxi_k/dx_d
 
 } siem_region;
 
@@ -189,7 +189,7 @@ void FC_FUNC_(hyp_gpu_prepare_region, HYP_GPU_PREPARE_REGION)
         gpuCreateCopy_todevice_realw(&reg->RhoJW, h_storerhojw,
                                     (size_t)NGLL_INF3 * reg->nelem);
     }
-        
+
 
     // Regional Kphi that we will write to each step
     gpuMalloc_realw(&reg->Kphi, reg->nnode1);
@@ -200,17 +200,17 @@ void FC_FUNC_(hyp_gpu_prepare_region, HYP_GPU_PREPARE_REGION)
 
 
 // SETUP POISSON LOAD (solid regions)
-// Call after hyp_gpu_prepare_region for the same region, which uploads RhoJW.
+// Call after hyp_gpu_prepare_region for the same region, which sends RhoJW.
 extern EXTERN_LANG
-void FC_FUNC_(hyp_gpu_prepare_load, HYP_GPU_PREPARE_LOAD)
+void FC_FUNC_(hyp_gpu_prepare_rhs, HYP_GPU_PREPARE_RHS)
     (int   *ireg,
      int   *nelem,
-     int   *h_idispl,     // (27, nelem) 0-based iglob of the NGLL=5 node
-     int   *h_igdof,      // (27, nelem) gdof1(inode_elmt1)
-     realw *h_dxidx       // (27, 3, 3, nelem) dxi_k/dx_d
+     int   *h_ibool5,     // (27, nelem) 0-based iglob of the NGLL=5 node
+     int   *h_ibool3,      // (27, nelem) gdof1(inode_elmt1)
+     realw *h_BigXi       // (27, 3, 3, nelem) dxi_k/dx_d
     ){
 
-    TRACE("hyp_gpu_prepare_load");
+    TRACE("hyp_gpu_prepare_rhs");
 
     siem_region *reg = region_from_id(*ireg);
     if (*nelem != reg->nelem)
@@ -218,12 +218,12 @@ void FC_FUNC_(hyp_gpu_prepare_load, HYP_GPU_PREPARE_LOAD)
     if (reg->nelem == 0) return;
 
     const size_t npts = (size_t)NGLL_INF3 * reg->nelem;
-    gpuCreateCopy_todevice_int  (&reg->d_load_idispl, h_idispl, npts);
-    gpuCreateCopy_todevice_int  (&reg->d_load_igdof,  h_igdof,  npts);
-    gpuCreateCopy_todevice_realw(&reg->d_load_dxidx,  h_dxidx,  9 * npts);
+    gpuCreateCopy_todevice_int  (&reg->d_load_ibool5,  h_ibool5,     npts);
+    gpuCreateCopy_todevice_int  (&reg->d_load_ibool3,  h_ibool3,     npts);
+    gpuCreateCopy_todevice_realw(&reg->d_load_BigXi,   h_BigXi,  9 * npts);
     reg->has_load = 1;
 
-    GPU_ERROR_CHECKING ("hyp_gpu_prepare_load");
+    GPU_ERROR_CHECKING ("hyp_gpu_prepare_RHS");
 }
 
 
@@ -344,7 +344,7 @@ __global__ void kernel_solid_poisson_load(
         const int   *__restrict__ ibool5,   // (27, nelem) the ibool in 5gll ararys for the 3 node
         const int   *__restrict__ ibool3,   // (27, nelem) ibool in 3gll 
         const realw *__restrict__ rhojw,    // (27, nelem) rho detJ w
-        const realw *__restrict__ dxidx,    // (27, 3 d, 3 k, nelem) dxi_k/dx_d
+        const realw *__restrict__ BigXi,    // (27, 3 d, 3 k, nelem) dxi_k/dx_d
         const realw *__restrict__ displ,    // (3, nglob) elastic displacement
         realw       *load                   // (0:neq1) global load, added into
         ){
@@ -372,16 +372,14 @@ __global__ void kernel_solid_poisson_load(
     // load_(stn)  = 
     // Σ_p  ℓ'_s(ξ_p)  F_1^{ptn} + ℓ'_t(η_p)  F_2^{spn} + ℓ'_n(ζ_p)  F_3^{stp} 
     // Where p is a sum over NGLL_1D 
-
-
     if (active){
         // ρωJ at abg
         const realw  pwJ     = rhojw[ptin27Nelem];
 
-        // point to start of dxidx in memory + 
+        // point to start of BigXi in memory + 
         // Each element stores 9 dxi_i/dx_j at 27 points so 
         // point in memroy is start + ielmt*27*9 + igll
-        const realw *BigXi = dxidx + (size_t)globelem * 9 * NGLL_INF3 + igll;
+        const realw *Xijac = BigXi + (size_t)globelem * 9 * NGLL_INF3 + igll;
 
         // Load global displacement for this node using 5GLL ibool
         const int    iglob = ibool5[ptin27Nelem];
@@ -392,9 +390,9 @@ __global__ void kernel_solid_poisson_load(
         #pragma unroll
         // Get values for k = 1, 2, 3 
         for (int k = 0; k < 3; k++){
-            F[k][ielem8][igll] = pwJ * (BigXi[(3*k    ) * NGLL_INF3] * sx
-                                      + BigXi[(3*k + 1) * NGLL_INF3] * sy
-                                      + BigXi[(3*k + 2) * NGLL_INF3] * sz );
+            F[k][ielem8][igll] = pwJ * (Xijac[(3*k    ) * NGLL_INF3] * sx
+                                      + Xijac[(3*k + 1) * NGLL_INF3] * sy
+                                      + Xijac[(3*k + 2) * NGLL_INF3] * sz );
         }
     }
 
@@ -403,11 +401,8 @@ __global__ void kernel_solid_poisson_load(
 
     // At this point we have computed 
     // F_k^{abg} = (ρJw)^{abg} Σ_k (s_j^{abg}(∂Ξ_k/∂x_j)^{abg})
-
     // Now compute load at stn
     // Σ_p  ℓ'_s(ξ_p)  F_1^{ptn} + ℓ'_t(η_p)  F_2^{spn} + ℓ'_n(ζ_p)  F_3^{stp} 
-
-
     // ---- Phase 2: load at this thread's node (stn) = ijk
     const int s =  igll % NGLL_INF;
     const int t = (igll / NGLL_INF) % NGLL_INF;
@@ -429,6 +424,108 @@ __global__ void kernel_solid_poisson_load(
 
 
 
+
+__global__ void kernel_fluid_poisson_load(
+    // NOTE - this could be done by treating it the same as Kphi 
+    // but not doing this in case we ever want to add in rotation 
+    // In this case, we basically do the solid kernel but first compute 
+    // the displacement from the scalar potential
+
+    const int    nelem,                 // elements in the region
+    const int   *__restrict__ ibool5,   // (27, nelem) the ibool in 5gll ararys for the 3 node
+    const int   *__restrict__ ibool3,   // (27, nelem) ibool in 3gll 
+    const realw *__restrict__ rhojw,    // (27, nelem) rho detJ w
+    const realw *__restrict__ BigXi,    // (27, 3 d, 3 k, nelem) dxi_k/dx_d
+    const realw *__restrict__ scapot,   // (nglob) scalar potential
+    realw       *load                   // (0:neq1) global load, added into
+    ){
+
+    // Shared memory for the total threads in this block 
+    // 8 * 27 = 216 -- each point has 3 components (x,y,z)
+    __shared__ realw F[3][NELEM_IN_BLOCK][NGLL_INF3];
+
+    // Each block has 8 (ish) elements
+    const int  ielem8     = threadIdx.x / NGLL_INF3;              // elem_id out of 8
+    const int  igll       = threadIdx.x - ielem8 * NGLL_INF3;     // gll point 
+    const int  globelem   = blockIdx.x * NELEM_IN_BLOCK + ielem8; // global elem id
+
+    // ngll x ngll x ngll indexes
+    const int a =  igll % NGLL_INF;
+    const int b = (igll / NGLL_INF) % NGLL_INF;
+    const int g =  igll / (NGLL_INF * NGLL_INF);
+
+    // Check thread is valid GLL 
+    const bool active = (globelem < nelem);
+
+    // Look for point in 27 x nelems array
+    const size_t ptin27Nelem = (size_t)globelem * NGLL_INF3 + igll;
+
+
+    // ----------- STEP 0:  -----------
+    // Put the potential into shared memory as we are about to compute 
+    // its gradient 
+    __shared__ realw SP[NELEM_IN_BLOCK][NGLL_INF3];
+    if (active){
+        // Add my igll points scalar pot to shared memory 
+        SP[ielem8][igll] = scapot[ibool5[ptin27Nelem]];
+    } 
+
+    // Sync Needs to sit outside as we havent returned the inactive yet 
+    __syncthreads();
+
+    if (active){
+        realw grad_SP[3];
+
+        // The inv jac for this element start memorypoint 
+        const realw *Xijac = BigXi + (size_t)globelem * 9 * NGLL_INF3 + igll;
+
+        // deriv_lagrange * potential at point 
+        realw thissum[3] = {0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int p = 0; p < NGLL_INF; p++){
+            thissum[0] +=  dlag3[p*NGLL_INF + a] * SP[ielem8][p +  b* NGLL_INF + g*NGLL_INF*NGLL_INF];
+            thissum[1] +=  dlag3[p*NGLL_INF + b] * SP[ielem8][a +  p* NGLL_INF + g*NGLL_INF*NGLL_INF];
+            thissum[2] +=  dlag3[p*NGLL_INF + g] * SP[ielem8][a +  b* NGLL_INF + p*NGLL_INF*NGLL_INF];
+        }
+
+        // gradient of kth component 
+        #pragma unroll
+        for (int k = 0; k < 3; k++){
+            grad_SP[k] = thissum[0]*Xijac[(k  ) * NGLL_INF3]+ 
+                         thissum[1]*Xijac[(k+3) * NGLL_INF3]+
+                         thissum[2]*Xijac[(k+6) * NGLL_INF3];
+        }
+
+        // ----------- STEP 1 from solid kernel:  -----------
+        const realw  pwJ     = rhojw[ptin27Nelem];
+        #pragma unroll
+        for (int k = 0; k < 3; k++){
+            F[k][ielem8][igll] = pwJ * (Xijac[(3*k    ) * NGLL_INF3] * grad_SP[0]
+                                      + Xijac[(3*k + 1) * NGLL_INF3] * grad_SP[1]
+                                      + Xijac[(3*k + 2) * NGLL_INF3] * grad_SP[2] );
+        }
+    }
+
+    // no more syncs after this so we can return threads not doing stuff
+    __syncthreads();
+    if (!active) return;
+
+    // ----------- STEP 2 from the solid kernel  -----------
+    realw load_stn = 0.f;
+    #pragma unroll
+    for (int p = 0; p < NGLL_INF; p++){
+        load_stn += dlag3[a*NGLL_INF + p] * F[0][ielem8][p + NGLL_INF*b + NGLL_INF*NGLL_INF*g]
+                 +  dlag3[b*NGLL_INF + p] * F[1][ielem8][a + NGLL_INF*p + NGLL_INF*NGLL_INF*g]
+                 +  dlag3[g*NGLL_INF + p] * F[2][ielem8][a + NGLL_INF*b + NGLL_INF*NGLL_INF*p];
+    }
+    // gdof 0 is the node at infinity, which the CPU zeroes after assembly
+    const int ieq = ibool3[ptin27Nelem];
+    // -4 from -4piG non dim
+    if (ieq > 0) atomicAdd(&load[ieq], -4.f * load_stn);
+}
+
+
+
 // Wrapper for IC and CM 
 static void launch_solid_poisson_load(const siem_region *reg, const realw *displ){
     if (!reg->has_load || reg->nelem == 0) return;
@@ -436,12 +533,22 @@ static void launch_solid_poisson_load(const siem_region *reg, const realw *displ
     const int nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
     kernel_solid_poisson_load<<<nblocks, LOAD_NTHREADS>>>(
         reg->nelem,
-        reg->d_load_idispl.cuda, reg->d_load_igdof.cuda,
-        reg->RhoJW.cuda, reg->d_load_dxidx.cuda,
+        reg->d_load_ibool5.cuda, reg->d_load_ibool3.cuda,
+        reg->RhoJW.cuda, reg->d_load_BigXi.cuda,
         displ, Sglob.d_current_RHS1.cuda);
 }
 
+static void launch_fluid_poisson_load(const siem_region *reg, const realw *displ){
+    if (!reg->has_load || reg->nelem == 0) return;
 
+    // Compute number of blocks needed to cover all elements
+    const int nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
+    kernel_fluid_poisson_load<<<nblocks, LOAD_NTHREADS>>>(
+        reg->nelem,
+        reg->d_load_ibool5.cuda, reg->d_load_ibool3.cuda,
+        reg->RhoJW.cuda, reg->d_load_BigXi.cuda,
+        displ, Sglob.d_current_RHS1.cuda);
+}
 
 
 static void compute_poisson_load(void){
@@ -454,7 +561,9 @@ static void compute_poisson_load(void){
     launch_solid_poisson_load(&Sglob.IC, Sglob.mp->d_displ_inner_core.cuda);
 
     // -- Outer core
-    // TODO: fluid load (poisson_load_fluidNEW3FAST)
+    // TODO: allow rotation -- needs edits here 
+    launch_fluid_poisson_load(&Sglob.OC, Sglob.mp->d_displ_outer_core.cuda);
+
 
     // -- Crust mantle
     launch_solid_poisson_load(&Sglob.CM, Sglob.mp->d_displ_crust_mantle.cuda);
