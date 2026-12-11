@@ -6,15 +6,20 @@
 !=====================================================================
 */
 
+// NOTES: 
+// -- The mesh pointer should contain pgrav at all GLL points but we can 
+//    keep the pgrav1 (3GLL) on the Sglob separately, since we will have to 
+//    Upsample/downsample every timestep as we did for PETSC anyway! 
+
 #include "mesh_constants_gpu.h"
 
 #define NGLL_INF   3
 #define NGLL_INF3  27
 #define NREG 5          /* TODO We will need a check on this if trinf missing */
 
-#define IREG_IC    1
+#define IREG_IC    3
 #define IREG_OC    2
-#define IREG_CM    3
+#define IREG_CM    1
 #define IREG_TRINF 4
 #define IREG_INF   5
 
@@ -47,7 +52,6 @@ typedef struct {
     gpu_int_mem   d_inode_elmt;  
     gpu_realw_mem XiFac;
     gpu_realw_mem RhoJW;    // rho detJ w at the level-1 points (27, nelem)
-    gpu_realw_mem Kphi;
 
     // Poisson load (solid regions), from hyp_gpu_prepare_load
     int           has_load;
@@ -71,6 +75,8 @@ typedef struct {
     gpu_realw_mem d_pgrav;
     gpu_realw_mem d_pgrav_vel;
     gpu_realw_mem d_pgrav_acc;
+
+    gpu_realw_mem d_Kphi;
 
     // Matrix stuff
     gpu_realw_mem d_minv;
@@ -119,6 +125,7 @@ static siem_region *region_from_id(int id) {
     return NULL;
 }
 static void compute_poisson_load(void);
+static void compute_Kphi(void);
 
 
 
@@ -143,6 +150,7 @@ void FC_FUNC_(hyp_gpu_prepare_global, HYP_GPU_PREPARE_GLOBAL)(
     gpuMalloc_realw(&Sglob.d_pgrav,     Sglob.neq1p1);
     gpuMalloc_realw(&Sglob.d_pgrav_vel, Sglob.neq1p1);
     gpuMalloc_realw(&Sglob.d_pgrav_acc, Sglob.neq1p1);
+    gpuMalloc_realw(&Sglob.d_Kphi,      Sglob.neq1p1);
 
     /* Mass Matrix */
     gpuCreateCopy_todevice_realw(&Sglob.d_minv, h_minv1, Sglob.neq1p1);
@@ -158,6 +166,7 @@ void FC_FUNC_(hyp_gpu_prepare_global, HYP_GPU_PREPARE_GLOBAL)(
     gpuMemset_realw(&Sglob.d_pgrav_acc,    Sglob.neq1p1, 0);
     gpuMemset_realw(&Sglob.d_stored_RHS1,  Sglob.neq1p1, 0);
     gpuMemset_realw(&Sglob.d_current_RHS1, Sglob.neq1p1, 0);
+    gpuMemset_realw(&Sglob.d_Kphi,         Sglob.neq1p1, 0);
 
     GPU_ERROR_CHECKING ("hyp_gpu_prepare_global");
 }
@@ -190,11 +199,6 @@ void FC_FUNC_(hyp_gpu_prepare_region, HYP_GPU_PREPARE_REGION)
                                     (size_t)NGLL_INF3 * reg->nelem);
     }
 
-
-    // Regional Kphi that we will write to each step
-    gpuMalloc_realw(&reg->Kphi, reg->nnode1);
-    gpuMemset_realw(&reg->Kphi, reg->nnode1, 0);
-
     GPU_ERROR_CHECKING ("hyp_gpu_prepare_region");
 }
 
@@ -206,7 +210,7 @@ void FC_FUNC_(hyp_gpu_prepare_rhs, HYP_GPU_PREPARE_RHS)
     (int   *ireg,
      int   *nelem,
      int   *h_ibool5,     // (27, nelem) 0-based iglob of the NGLL=5 node
-     int   *h_ibool3,      // (27, nelem) gdof1(inode_elmt1)
+     int   *h_ibool3,     // (27, nelem) gdof1(inode_elmt1)
      realw *h_BigXi       // (27, 3, 3, nelem) dxi_k/dx_d
     ){
 
@@ -225,6 +229,27 @@ void FC_FUNC_(hyp_gpu_prepare_rhs, HYP_GPU_PREPARE_RHS)
 
     GPU_ERROR_CHECKING ("hyp_gpu_prepare_RHS");
 }
+
+
+extern EXTERN_LANG
+void FC_FUNC_(hyp_gpu_prepare_trinf, HYP_GPU_PREPARE_TRINF)
+    (int   *ireg,
+     int   *nelem,
+     int   *h_ibool3){
+    // hyp_gpu_prepare_trinf uploads ibool3 but we dont need BigXi or 
+    // ibool5 hence we dont call hyp_gpu_prepare_rhs
+    TRACE("hyp_gpu_prepare_trinf");
+    siem_region *reg = region_from_id(*ireg);
+    if (*nelem != reg->nelem)
+        exit_on_error("hyp_gpu_prepare_trinf: nelem differs from hyp_gpu_prepare_region");
+    if (reg->nelem == 0) return;
+    const size_t npts = (size_t)NGLL_INF3 * reg->nelem;
+    gpuCreateCopy_todevice_int  (&reg->d_load_ibool3,  h_ibool3,     npts);
+    GPU_ERROR_CHECKING ("hyp_gpu_prepare_trinf");
+}
+
+
+
 
 
 // Setup scalars 
@@ -309,8 +334,8 @@ void FC_FUNC_(hyp_gpu_solve, HYP_GPU_SOLVE)(long *Mesh_pointer_f){
             Sscal.half_dt, Sscal.half_dt2, Sglob.d_pgrav.cuda, 
             Sglob.d_pgrav_vel.cuda, Sglob.d_pgrav_acc.cuda);
 
-        // Now compute forces 
-        //kernel_compute_Kphi<<<>>>();
+        // Now compute forces K phi 
+        compute_Kphi();
 
         // Get acceleration using RHS load ramp 
 
@@ -320,9 +345,16 @@ void FC_FUNC_(hyp_gpu_solve, HYP_GPU_SOLVE)(long *Mesh_pointer_f){
         // Newmark corrector
     }
 
-    // Memcopy RHS to store 
 
-
+    // Store the RHS from this steo one by swapping the two buffers
+    // (pointers only). The old stored buffer becomes current and
+    // is zeroed by compute_poisson_load at the start of the next step.
+    {
+        gpu_realw_mem tmp    = Sglob.d_stored_RHS1;
+        Sglob.d_stored_RHS1  = Sglob.d_current_RHS1;
+        Sglob.d_current_RHS1 = tmp;
+    }
+    
     // Assemble pgrav globally to send back to elastic solver
 
     GPU_ERROR_CHECKING("hyp_gpu_solve");
@@ -335,9 +367,6 @@ void FC_FUNC_(hyp_gpu_solve, HYP_GPU_SOLVE)(long *Mesh_pointer_f){
 
 
 /* --------------- RHS LOADING --------------- */
-
-
-
 
 __global__ void kernel_solid_poisson_load(
         const int    nelem,                 // elements in the region
@@ -421,8 +450,6 @@ __global__ void kernel_solid_poisson_load(
     // -4 from -4piG non dim
     if (ieq > 0) atomicAdd(&load[ieq], -4.f * load_stn);
 }
-
-
 
 
 __global__ void kernel_fluid_poisson_load(
@@ -564,9 +591,126 @@ static void compute_poisson_load(void){
     // TODO: allow rotation -- needs edits here 
     launch_fluid_poisson_load(&Sglob.OC, Sglob.mp->d_displ_outer_core.cuda);
 
-
     // -- Crust mantle
     launch_solid_poisson_load(&Sglob.CM, Sglob.mp->d_displ_crust_mantle.cuda);
 
     GPU_ERROR_CHECKING("compute_poisson_load");
 }
+
+
+
+/// --------- K phi action  ---------
+
+__global__ void kernel_Kphi_region(
+    const int                 nelem, 
+    const int   *__restrict__ ibool3,
+    const realw *__restrict__ XiFac,
+    const realw *__restrict__ scapot,
+    realw       *Kphi 
+    ){
+    // Executes subroutine compute_Kphi_region from CPU code
+    // and puts it straight into the global d_Kphi 
+
+    // Determine my global index/igll etc 
+    const int  ielem8     = threadIdx.x / NGLL_INF3;              // elem_id out of 8
+    const int  igll       = threadIdx.x - ielem8 * NGLL_INF3;     // gll point 
+    const int  globelem   = blockIdx.x * NELEM_IN_BLOCK + ielem8; // global elem id
+
+    // ngll x ngll x ngll indexes
+    const int a =  igll % NGLL_INF;
+    const int b = (igll / NGLL_INF) % NGLL_INF;
+    const int g =  igll / (NGLL_INF * NGLL_INF);
+
+    // Check thread is valid GLL 
+    const bool active = (globelem < nelem);
+
+    // Look for point in 27 x nelems array
+    const size_t ptin27Nelem = (size_t)globelem * NGLL_INF3 + igll;
+
+
+    // ----------- STEP 0:  -----------
+    // Put the potential into shared memory
+    __shared__ realw s_phi[NELEM_IN_BLOCK][NGLL_INF3];
+    if (active){
+        // Add my igll points scalar pot to shared memory 
+        s_phi[ielem8][igll] = scapot[ibool3[ptin27Nelem]];
+    } 
+    __syncthreads();
+
+    __shared__ realw Pijk[3][NELEM_IN_BLOCK][NGLL_INF3];
+    // ----------- STEP 1: -----------
+    // Compute for each GLL do p = 1, NGLLX
+    if (active){
+        // Matrix vector for this thread
+        realw  tmp[3] = {0.f, 0.f, 0.f};
+
+        #pragma unroll
+        for (int p = 0; p < NGLL_INF; p++){ 
+            tmp[0] += s_phi[ielem8][p+b*NGLL_INF+g*NGLL_INF*NGLL_INF]*
+                                    dlag3[p*NGLL_INF + a];
+            tmp[1] += s_phi[ielem8][a+p*NGLL_INF+g*NGLL_INF*NGLL_INF]*
+                                    dlag3[p*NGLL_INF + b];
+            tmp[2] += s_phi[ielem8][a+b*NGLL_INF+p*NGLL_INF*NGLL_INF]*
+                                    dlag3[p*NGLL_INF + g];
+        } // p
+
+        const realw *X = XiFac + ((size_t)globelem*NGLL_INF3 + igll)*6;
+        // Contribute to the shared Pijk
+        Pijk[0][ielem8][igll] =  tmp[0]*X[0] + 
+                                 tmp[1]*X[3] + 
+                                 tmp[2]*X[4];
+        Pijk[1][ielem8][igll] =  tmp[0]*X[3] + 
+                                 tmp[1]*X[1] + 
+                                 tmp[2]*X[5];
+        Pijk[2][ielem8][igll] =  tmp[0]*X[4] + 
+                                 tmp[1]*X[5] + 
+                                 tmp[2]*X[2];
+    }
+
+    __syncthreads();
+    if (!active) return;
+
+    realw Kphisum = 0.f;
+    #pragma unroll
+    for (int q = 0; q < NGLL_INF; q++){
+        Kphisum += dlag3[a*NGLL_INF + q] * Pijk[0][ielem8][q + NGLL_INF*b + NGLL_INF*NGLL_INF*g]
+                +  dlag3[b*NGLL_INF + q] * Pijk[1][ielem8][a + NGLL_INF*q + NGLL_INF*NGLL_INF*g]
+                +  dlag3[g*NGLL_INF + q] * Pijk[2][ielem8][a + NGLL_INF*b + NGLL_INF*NGLL_INF*q];
+    }
+
+
+    // Compute my gll's local Kphi using Pijk and assemble to global
+    int ieq = ibool3[ptin27Nelem];
+    if (ieq > 0) atomicAdd(&Kphi[ieq], Kphisum);
+
+
+}
+
+
+
+
+void compute_Kphi_region(const siem_region *reg, const realw *pgrav){
+    // Launches CUDA kernel for one Kphi region 
+    if (reg->nelem == 0) return;
+    const int nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
+    // Launch kernel 
+    kernel_Kphi_region<<<nblocks, LOAD_NTHREADS>>>(
+        reg->nelem, 
+        reg->d_load_ibool3.cuda,
+        reg->XiFac.cuda, pgrav, 
+        Sglob.d_Kphi.cuda);
+}
+
+
+ void compute_Kphi(){
+    // Driver for the 5 regional kernels equivalent to compute_Kphi
+    
+    // Reset to 0
+    gpuMemset_realw(&Sglob.d_Kphi, Sglob.neq1p1, 0);
+    // Run for each region 
+    compute_Kphi_region(&Sglob.IC, Sglob.d_pgrav.cuda);
+    compute_Kphi_region(&Sglob.OC, Sglob.d_pgrav.cuda);
+    compute_Kphi_region(&Sglob.CM, Sglob.d_pgrav.cuda);
+    compute_Kphi_region(&Sglob.TRINF, Sglob.d_pgrav.cuda);
+}
+

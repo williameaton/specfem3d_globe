@@ -210,30 +210,36 @@ subroutine hyperbolic_prepare_gpu()
   call hyp_gpu_set_scalars(real(chi, kind=CUSTOM_REAL), cg2, hyp_dt, nhypiters)
 
   ! Setup the regional arrays
-  call hyp_gpu_prepare_region(1, nnode_ic1, NSPEC_INNER_CORE,   &
+  call hyp_gpu_prepare_region(IREGION_INNER_CORE, nnode_ic1, NSPEC_INNER_CORE,   &
           xifac_ic, storerhojw_ic1)
-  call hyp_gpu_prepare_region(2, nnode_oc1, NSPEC_OUTER_CORE,   &
+  call hyp_gpu_prepare_region(IREGION_OUTER_CORE, nnode_oc1, NSPEC_OUTER_CORE,   &
           xifac_oc, storerhojw_oc1)
-  call hyp_gpu_prepare_region(3, nnode_cm1, NSPEC_CRUST_MANTLE, &
+  call hyp_gpu_prepare_region(IREGION_CRUST_MANTLE, nnode_cm1, NSPEC_CRUST_MANTLE, &
           xifac_cm, storerhojw_cm1)
   if(ADD_TRINF)then 
-    call hyp_gpu_prepare_region(4, nnode_trinf1, NSPEC_TRINFINITE, & 
+    call hyp_gpu_prepare_region(IREGION_TRINFINITE, nnode_trinf1, NSPEC_TRINFINITE, & 
         xifac_trinf, dummy_rhojw)
   endif
 
   ! RHS stuff 
   ! Inner core
-  call prepare_RHS_gpu(1, NSPEC_INNER_CORE, NGLOB_INNER_CORE, ibool_inner_core, &
+  call prepare_RHS_gpu(IREGION_INNER_CORE, NSPEC_INNER_CORE, NGLOB_INNER_CORE, ibool_inner_core, &
                         xstore_inner_core, ystore_inner_core, zstore_inner_core, &
                         nnode_ic1, inode_elmt_ic1, gdof_ic1)
   ! Outer core
-  call prepare_RHS_gpu(2, NSPEC_OUTER_CORE, NGLOB_OUTER_CORE, ibool_outer_core, &
+  call prepare_RHS_gpu(IREGION_OUTER_CORE, NSPEC_OUTER_CORE, NGLOB_OUTER_CORE, ibool_outer_core, &
                         xstore_outer_core, ystore_outer_core, zstore_outer_core, &
                         nnode_oc1, inode_elmt_oc1, gdof_oc1)
   ! Crust mantle
-  call prepare_RHS_gpu(3, NSPEC_CRUST_MANTLE, NGLOB_CRUST_MANTLE, ibool_crust_mantle, &
+  call prepare_RHS_gpu(IREGION_CRUST_MANTLE, NSPEC_CRUST_MANTLE, NGLOB_CRUST_MANTLE, ibool_crust_mantle, &
                         xstore_crust_mantle, ystore_crust_mantle, zstore_crust_mantle, &
                         nnode_cm1, inode_elmt_cm1, gdof_cm1)
+  ! Trinfinite 
+  if (ADD_TRINF)then 
+    call prepare_RHS_gpu(IREGION_TRINFINITE, NSPEC_TRINFINITE, NGLOB_TRINFINITE, ibool_trinfinite, &
+                        xstore_trinfinite, ystore_trinfinite, zstore_trinfinite, &
+                        nnode_trinf1, inode_elmt_trinf1, gdof_trinf1)
+  endif 
 
 end subroutine
 
@@ -287,7 +293,7 @@ subroutine prepare_RHS_gpu(ireg, nelem, nglob, ibool, xstore, ystore, zstore, &
     ibool3(:,i_elmt)  = gdof1(inode_elmt1(:,i_elmt))
 
     ! fictitious central-cube elements: leave dxidx = 0 (their rhojw is 0 too)
-    if (ireg == 1) then
+    if (ireg == IREGION_INNER_CORE) then
       if (idoubling_inner_core(i_elmt) == IFLAG_IN_FICTITIOUS_CUBE) cycle
     endif
 
@@ -308,8 +314,12 @@ subroutine prepare_RHS_gpu(ireg, nelem, nglob, ibool, xstore, ystore, zstore, &
     enddo
   enddo
 
-  call hyp_gpu_prepare_rhs(ireg, nelem, ibool5, ibool3, BigXi)
-
+  if(ireg == IREGION_TRINFINITE)then 
+    call hyp_gpu_prepare_trinf(ireg, nelem, ibool3)
+  else 
+    call hyp_gpu_prepare_rhs(ireg, nelem, ibool5, ibool3, BigXi)
+  endif 
+  
   deallocate(ibool5, ibool3, BigXi)
 
 end subroutine
@@ -327,30 +337,31 @@ subroutine prepare_Kphi_routine()
 
   call regional_XiFac(xifac_ic, ibool_inner_core, xstore_inner_core, &
                       ystore_inner_core, zstore_inner_core, & 
-                      NSPEC_INNER_CORE, NGLOB_INNER_CORE)
+                      NSPEC_INNER_CORE, NGLOB_INNER_CORE, .true.)
   call regional_XiFac(xifac_oc, ibool_outer_core, xstore_outer_core, &
                       ystore_outer_core, zstore_outer_core, & 
-                      NSPEC_OUTER_CORE, NGLOB_OUTER_CORE)
+                      NSPEC_OUTER_CORE, NGLOB_OUTER_CORE, .false.)
   call regional_XiFac(XiFac_cm, ibool_crust_mantle, xstore_crust_mantle, &
                       ystore_crust_mantle, zstore_crust_mantle, & 
-                      NSPEC_CRUST_MANTLE, NGLOB_CRUST_MANTLE)
+                      NSPEC_CRUST_MANTLE, NGLOB_CRUST_MANTLE, .false.)
 
   if (ADD_TRINF)then 
       allocate(XiFac_trinf(6, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NSPEC_TRINFINITE)) 
       call regional_XiFac(XiFac_trinf, ibool_trinfinite, xstore_trinfinite,&
                           ystore_trinfinite, zstore_trinfinite, NSPEC_TRINFINITE,& 
-                          NGLOB_TRINFINITE)
+                          NGLOB_TRINFINITE, .false.)
   endif 
 
 end subroutine
 
 
-subroutine regional_XiFac(xifac_reg, ibool, xstore, ystore, zstore, nelem, nglob)
+subroutine regional_XiFac(xifac_reg, ibool, xstore, ystore, zstore, nelem, nglob, isIC)
   use siem_gll_library, only: NGNOD_INF, zwgljd, dshape_function_hex8, gll_quadrature, kdble
   use siem_math_library, only: determinant,invert
+  use specfem_par_innercore, only: idoubling_inner_core
 
   implicit none 
-
+  logical :: isIC
   integer :: nelem, nglob
   integer,intent(in)     :: ibool(NGLLX,NGLLY,NGLLZ,nelem)
   real(kind=CUSTOM_REAL),intent(in) :: xstore(nglob), ystore(nglob), zstore(nglob)
@@ -414,7 +425,14 @@ subroutine regional_XiFac(xifac_reg, ibool, xstore, ystore, zstore, nelem, nglob
             xifac_tmp(6) = xifac_tmp(6) +  jac(comp,2)*jac(comp,3) !23
           enddo 
       
+          ! The GPU mode uses these arays but doesn't cycle out the
+          ! ficticious IC elements so here set them to be 0 so they 
+          ! multiply to nothing 
           xifac_reg(:,i,j,k,i_elmt) = xifac_tmp * detjac * gllw(igll)
+          if (isIC .and. &
+             idoubling_inner_core(i_elmt) == IFLAG_IN_FICTITIOUS_CUBE)&
+             xifac_reg(:,i,j,k,i_elmt) = zero
+
         enddo
       enddo 
     enddo 
