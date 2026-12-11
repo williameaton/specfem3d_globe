@@ -201,7 +201,8 @@ end subroutine
 
 subroutine hyperbolic_prepare_gpu()
   implicit none 
-  
+  real(kind=CUSTOM_REAL) :: dummy_rhojw(1)
+
   ! Global stuff
   call hyp_gpu_prepare_global(neq1, hyp_minv1)
 
@@ -209,12 +210,116 @@ subroutine hyperbolic_prepare_gpu()
   call hyp_gpu_set_scalars(real(chi, kind=CUSTOM_REAL), cg2, hyp_dt, nhypiters)
 
   ! Setup the regional arrays
-  call hyp_gpu_prepare_region(1, nnode_ic1, NSPEC_INNER_CORE,   xifac_ic)
-  call hyp_gpu_prepare_region(2, nnode_oc1, NSPEC_OUTER_CORE,   xifac_oc)
-  call hyp_gpu_prepare_region(3, nnode_cm1, NSPEC_CRUST_MANTLE, xifac_cm)
+  call hyp_gpu_prepare_region(1, nnode_ic1, NSPEC_INNER_CORE,   &
+          xifac_ic, storerhojw_ic1)
+  call hyp_gpu_prepare_region(2, nnode_oc1, NSPEC_OUTER_CORE,   &
+          xifac_oc, storerhojw_oc1)
+  call hyp_gpu_prepare_region(3, nnode_cm1, NSPEC_CRUST_MANTLE, &
+          xifac_cm, storerhojw_cm1)
   if(ADD_TRINF)then 
-    call hyp_gpu_prepare_region(4, nnode_trinf1, NSPEC_TRINFINITE, xifac_trinf)
-  endif 
+    call hyp_gpu_prepare_region(4, nnode_trinf1, NSPEC_TRINFINITE, & 
+        xifac_trinf, dummy_rhojw)
+  endif
+
+  ! RHS stuff 
+  ! for the load, we need some extra arrays which store: 
+  ! (1) ibool5 -- this is the the ibool value of the GLL5 arrays for the 
+  !               27 level-1 nodes. E.g. we store (27, nelemts) where each
+  !               has the global dof value from the 5gll 
+  ! (2) ibool3  -- this holds the ibool in the level1 arrays 
+  ! (3) BigXi   -- this is the del Xi_i / del x_j (inv jacobian) at each
+  !               gll point (igll, j, i, elemtn)
+  ! Inner core
+  call prepare_load_gpu(1, NSPEC_INNER_CORE, NGLOB_INNER_CORE, ibool_inner_core, &
+                        xstore_inner_core, ystore_inner_core, zstore_inner_core, &
+                        nnode_ic1, inode_elmt_ic1, gdof_ic1)
+  ! Outer core
+  call prepare_load_gpu(2, NSPEC_OUTER_CORE, NGLOB_OUTER_CORE, ibool_outer_core, &
+                        xstore_outer_core, ystore_outer_core, zstore_outer_core, &
+                        nnode_oc1, inode_elmt_oc1, gdof_oc1)
+  ! Crust mantle
+  call prepare_load_gpu(3, NSPEC_CRUST_MANTLE, NGLOB_CRUST_MANTLE, ibool_crust_mantle, &
+                        xstore_crust_mantle, ystore_crust_mantle, zstore_crust_mantle, &
+                        nnode_cm1, inode_elmt_cm1, gdof_cm1)
+
+end subroutine
+
+
+
+subroutine prepare_load_gpu(ireg, nelem, nglob, ibool, xstore, ystore, zstore, &
+                            nnode1, inode_elmt1, gdof1)
+  ! Per-point data for the GPU solid Poisson load, the sum-factorised form of
+  ! poisson_load_solid3FAST. For each level-1 point i (i fastest) of each element:
+  !   idispl(i,e)     0-based iglob of the coincident NGLL=5 node (displacement)
+  !   igdof(i,e)      global level-1 equation number, 0 = node at infinity
+  !   dxidx(i,d,k,e)  dxi_k/dx_d, the inverse Jacobian
+  ! rho*detJ*w is storerhojw_*1, already sent by hyp_gpu_prepare_region.
+  ! The Jacobian is built exactly as in SIEM_prepare_solver_preintegrate3, so
+  ! dxidx times dlagrange_gll1 reproduces storederiv_*1.
+  ! ireg uses the GPU ids (1 = IC, 3 = CM), not IREGION_*.
+  use constants, only: IFLAG_IN_FICTITIOUS_CUBE
+  use siem_gll_library, only: NGNOD_INF, zwgljd, dshape_function_hex8
+  use siem_math_library, only: invert
+
+  implicit none
+
+  integer, intent(in) :: ireg, nelem, nglob, nnode1
+  integer, intent(in) :: ibool(NGLLX,NGLLY,NGLLZ,nelem)
+  integer, intent(in) :: inode_elmt1(NGLLCUBE_INF,nelem), gdof1(nnode1)
+  real(kind=CUSTOM_REAL), intent(in) :: xstore(nglob), ystore(nglob), zstore(nglob)
+
+  integer, allocatable :: ibool5(:,:), ibool3(:,:)
+  real(kind=CUSTOM_REAL), allocatable :: Bigxi(:,:,:,:)
+
+  real(kind=kdble), parameter :: jalpha = 0.0_kdble, jbeta = 0.0_kdble
+  real(kind=kdble) :: xigll(NGLLX_INF), wxgll(NGLLX_INF), etagll(NGLLY_INF), wygll(NGLLY_INF), &
+                      zetagll(NGLLZ_INF), wzgll(NGLLZ_INF)
+  real(kind=kdble) :: dshape_hex8(NDIM,NGNOD_INF,NGLLCUBE_INF)
+  real(kind=CUSTOM_REAL) :: coord(NGNOD_INF,NDIM), jac(NDIM,NDIM)
+  integer :: ignod(NGNOD_INF)
+  integer :: i, i_elmt, ier
+
+  allocate(ibool5(NGLLCUBE_INF,nelem), ibool3(NGLLCUBE_INF,nelem), &
+           BigXi(NGLLCUBE_INF,NDIM,NDIM,nelem), stat=ier)
+  if (ier /= 0) stop 'Error allocating arrays in prepare_load_gpu'
+  BigXi(:,:,:,:) = 0.0_CUSTOM_REAL
+
+  ! The usual GLL stuff 
+  call zwgljd(xigll,   wxgll, NGLLX_INF, jalpha, jbeta)
+  call zwgljd(etagll,  wygll, NGLLY_INF, jalpha, jbeta)
+  call zwgljd(zetagll, wzgll, NGLLZ_INF, jalpha, jbeta)
+  call dshape_function_hex8(NDIM, NGNOD_INF, NGLLX_INF, NGLLY_INF, NGLLZ_INF, NGLLCUBE_INF, &
+                            xigll, etagll, zetagll, dshape_hex8)
+
+  do i_elmt = 1, nelem
+    ibool5(:,i_elmt) = reshape(ibool(1:NGLLX:2,1:NGLLY:2,1:NGLLZ:2,i_elmt), (/NGLLCUBE_INF/)) - 1
+    ibool3(:,i_elmt)  = gdof1(inode_elmt1(:,i_elmt))
+
+    ! fictitious central-cube elements: leave dxidx = 0 (their rhojw is 0 too)
+    if (ireg == 1) then
+      if (idoubling_inner_core(i_elmt) == IFLAG_IN_FICTITIOUS_CUBE) cycle
+    endif
+
+    ! EXODUS corner order, as in SIEM_prepare_solver_preintegrate3
+    ignod(1)   = ibool(1,1,1,i_elmt);             ignod(2) = ibool(NGLLX,1,1,i_elmt)
+    ignod(3)   = ibool(NGLLX,NGLLY,1,i_elmt);     ignod(4) = ibool(1,NGLLY,1,i_elmt)
+    ignod(5)   = ibool(1,1,NGLLZ,i_elmt);         ignod(6) = ibool(NGLLX,1,NGLLZ,i_elmt)
+    ignod(7)   = ibool(NGLLX,NGLLY,NGLLZ,i_elmt); ignod(8) = ibool(1,NGLLY,NGLLZ,i_elmt)
+    coord(:,1) = xstore(ignod(:))
+    coord(:,2) = ystore(ignod(:))
+    coord(:,3) = zstore(ignod(:))
+
+    do i = 1, NGLLCUBE_INF
+      ! jac(k,d) = dx_d/dxi_k; after inversion jac(d,k) = dxi_k/dx_d
+      jac(:,:) = real(matmul(dshape_hex8(:,:,i), coord), kind=CUSTOM_REAL)
+      call invert(jac)
+      BigXi(i,:,:,i_elmt) = jac(:,:)
+    enddo
+  enddo
+
+  call hyp_gpu_prepare_load(ireg, nelem, ibool5, ibool3, BigXi)
+
+  deallocate(ibool5, ibool3, BigXi)
 
 end subroutine
 

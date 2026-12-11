@@ -18,6 +18,21 @@
 #define IREG_TRINF 4
 #define IREG_INF   5
 
+// POISSON LOAD PARAMS 
+// We can fit 27 * 8 into 256 threads 
+#define NELEM_IN_BLOCK 8                         
+#define LOAD_NTHREADS    (NELEM_IN_BLOCK * NGLL_INF3)
+
+// We only need the derivs at the 3 GLL 
+// l'_p(xi_a) for the 3-point GLL nodes xi = -1, 0, 1, stored [p][a]
+__constant__ realw dlag3[NGLL_INF * NGLL_INF] = {
+    -1.5f, -0.5f,  0.5f,     // l'_0(xi) = xi - 1/2
+     2.0f,  0.0f, -2.0f,     // l'_1(xi) = -2 xi
+    -0.5f,  0.5f,  1.5f      // l'_2(xi) = xi + 1/2
+};
+
+
+
 // Static GLL weights and lagrange derivatives
 realw d_wgll[NGLL_INF];
 realw d_hprime[NGLL_INF * NGLL_INF];
@@ -31,8 +46,16 @@ typedef struct {
     /* arrays */
     gpu_int_mem   d_inode_elmt;  
     gpu_realw_mem XiFac;
+    gpu_realw_mem RhoJW;    // rho detJ w at the level-1 points (27, nelem)
     gpu_realw_mem Kphi;
-} siem_region; 
+
+    // Poisson load (solid regions), from hyp_gpu_prepare_load
+    int           has_load;
+    gpu_int_mem   d_load_idispl;  // (27, nelem) 0-based iglob of the NGLL=5 node
+    gpu_int_mem   d_load_igdof;   // (27, nelem) global level-1 equation
+    gpu_realw_mem d_load_dxidx;   // (27, 3 d, 3 k, nelem) dxi_k/dx_d
+
+} siem_region;
 
 
 /* Global variables */
@@ -43,13 +66,17 @@ typedef struct {
 
     // Newmark stuff 
     gpu_realw_mem d_stored_RHS1;
+    gpu_realw_mem d_current_RHS1;
     // potential and its time derivs
     gpu_realw_mem d_pgrav;
     gpu_realw_mem d_pgrav_vel;
     gpu_realw_mem d_pgrav_acc;
 
-    // Matrix stuff 
+    // Matrix stuff
     gpu_realw_mem d_minv;
+
+    // SPECFEM mesh, for the device displacement
+    Mesh *mp;
 
     // The 5 regions
     siem_region IC; 
@@ -91,6 +118,7 @@ static siem_region *region_from_id(int id) {
     exit_on_error("region_from_id: unknown region id");
     return NULL;
 }
+static void compute_poisson_load(void);
 
 
 
@@ -119,15 +147,17 @@ void FC_FUNC_(hyp_gpu_prepare_global, HYP_GPU_PREPARE_GLOBAL)(
     /* Mass Matrix */
     gpuCreateCopy_todevice_realw(&Sglob.d_minv, h_minv1, Sglob.neq1p1);
 
-    // /* Stored load from past timestep */
-    gpuMalloc_realw(&Sglob.d_stored_RHS1, Sglob.neq1p1);
+    // /* Stored load from past timestep & current */
+    gpuMalloc_realw(&Sglob.d_stored_RHS1,  Sglob.neq1p1);
+    gpuMalloc_realw(&Sglob.d_current_RHS1, Sglob.neq1p1);
 
 
     // Initialise arrays
-    gpuMemset_realw(&Sglob.d_pgrav,       Sglob.neq1p1, 0);
-    gpuMemset_realw(&Sglob.d_pgrav_vel,   Sglob.neq1p1, 0);
-    gpuMemset_realw(&Sglob.d_pgrav_acc,   Sglob.neq1p1, 0);
-    gpuMemset_realw(&Sglob.d_stored_RHS1, Sglob.neq1p1, 0);
+    gpuMemset_realw(&Sglob.d_pgrav,        Sglob.neq1p1, 0);
+    gpuMemset_realw(&Sglob.d_pgrav_vel,    Sglob.neq1p1, 0);
+    gpuMemset_realw(&Sglob.d_pgrav_acc,    Sglob.neq1p1, 0);
+    gpuMemset_realw(&Sglob.d_stored_RHS1,  Sglob.neq1p1, 0);
+    gpuMemset_realw(&Sglob.d_current_RHS1, Sglob.neq1p1, 0);
 
     GPU_ERROR_CHECKING ("hyp_gpu_prepare_global");
 }
@@ -138,7 +168,9 @@ void FC_FUNC_(hyp_gpu_prepare_region, HYP_GPU_PREPARE_REGION)
     (int *ireg, 
      int *nnode1, 
      int *nelem, 
-     realw *h_xifac){
+     realw *h_xifac,
+     realw *h_storerhojw
+    ){
     
     TRACE("hyp_gpu_prepare_region");
 
@@ -149,15 +181,49 @@ void FC_FUNC_(hyp_gpu_prepare_region, HYP_GPU_PREPARE_REGION)
     reg->nnode1 = *nnode1;
     reg->nelem  = *nelem;
 
-    // Copy over Xifac for this region
+    // Copy over relevant arrays for this region
     gpuCreateCopy_todevice_realw(&reg->XiFac, h_xifac, 
                                 (size_t)6 * NGLL_INF3 * reg->nelem);
+    // rho J w is (27, nelem), and only IC, OC and CM pass it (not TRINF)
+    if (*ireg == IREG_IC || *ireg == IREG_OC || *ireg == IREG_CM){
+        gpuCreateCopy_todevice_realw(&reg->RhoJW, h_storerhojw,
+                                    (size_t)NGLL_INF3 * reg->nelem);
+    }
         
+
     // Regional Kphi that we will write to each step
     gpuMalloc_realw(&reg->Kphi, reg->nnode1);
     gpuMemset_realw(&reg->Kphi, reg->nnode1, 0);
 
     GPU_ERROR_CHECKING ("hyp_gpu_prepare_region");
+}
+
+
+// SETUP POISSON LOAD (solid regions)
+// Call after hyp_gpu_prepare_region for the same region, which uploads RhoJW.
+extern EXTERN_LANG
+void FC_FUNC_(hyp_gpu_prepare_load, HYP_GPU_PREPARE_LOAD)
+    (int   *ireg,
+     int   *nelem,
+     int   *h_idispl,     // (27, nelem) 0-based iglob of the NGLL=5 node
+     int   *h_igdof,      // (27, nelem) gdof1(inode_elmt1)
+     realw *h_dxidx       // (27, 3, 3, nelem) dxi_k/dx_d
+    ){
+
+    TRACE("hyp_gpu_prepare_load");
+
+    siem_region *reg = region_from_id(*ireg);
+    if (*nelem != reg->nelem)
+        exit_on_error("hyp_gpu_prepare_load: nelem differs from hyp_gpu_prepare_region");
+    if (reg->nelem == 0) return;
+
+    const size_t npts = (size_t)NGLL_INF3 * reg->nelem;
+    gpuCreateCopy_todevice_int  (&reg->d_load_idispl, h_idispl, npts);
+    gpuCreateCopy_todevice_int  (&reg->d_load_igdof,  h_igdof,  npts);
+    gpuCreateCopy_todevice_realw(&reg->d_load_dxidx,  h_dxidx,  9 * npts);
+    reg->has_load = 1;
+
+    GPU_ERROR_CHECKING ("hyp_gpu_prepare_load");
 }
 
 
@@ -186,7 +252,7 @@ void FC_FUNC_(hyp_gpu_set_scalars, HYP_GPU_SET_SCALARS)
 
 
 // NEWMARK PREDICTOR KERNEL (CUDA)
-__global__ void hyp_predictor_kernel(
+__global__ void kernel_hyp_predictor(
     const int neq1p1, 
     const realw dt, 
     const realw dthalf, 
@@ -214,7 +280,7 @@ __global__ void hyp_predictor_kernel(
 
 
 extern EXTERN_LANG
-void FC_FUNC_(hyp_gpu_solve, HYP_GPU_SOLVE)(){
+void FC_FUNC_(hyp_gpu_solve, HYP_GPU_SOLVE)(long *Mesh_pointer_f){
     // Solves for a elastic single timestep by iterating
     // for hyperbolic system 
     realw iter_frac;
@@ -224,8 +290,12 @@ void FC_FUNC_(hyp_gpu_solve, HYP_GPU_SOLVE)(){
 
     TRACE("hyp_gpu_solve");
 
+    // SPECFEM mesh (device displacements); only set by prepare_GPU, which
+    // runs after hyperbolic_prepare, so it is taken here rather than at setup
+    Sglob.mp = (Mesh *) *Mesh_pointer_f;
+
     // Compute the RHS load 
-    //compute_RHS_load();
+    compute_poisson_load();
 
     // Iterate the kernel 
     for (iter = 0; iter < Sscal.nhypiters; iter++){
@@ -234,11 +304,26 @@ void FC_FUNC_(hyp_gpu_solve, HYP_GPU_SOLVE)(){
         iter_frac = (realw)(iter + 1)/Sscal.r_nhypiters;
 
         // Newmark predictor 
-        hyp_predictor_kernel<<<blocks, threads>>>(
+        kernel_hyp_predictor<<<blocks, threads>>>(
             Sglob.neq1p1, Sscal.dt, 
             Sscal.half_dt, Sscal.half_dt2, Sglob.d_pgrav.cuda, 
             Sglob.d_pgrav_vel.cuda, Sglob.d_pgrav_acc.cuda);
+
+        // Now compute forces 
+        //kernel_compute_Kphi<<<>>>();
+
+        // Get acceleration using RHS load ramp 
+
+        // Scatter & assemble 
+
+
+        // Newmark corrector
     }
+
+    // Memcopy RHS to store 
+
+
+    // Assemble pgrav globally to send back to elastic solver
 
     GPU_ERROR_CHECKING("hyp_gpu_solve");
 }
@@ -251,10 +336,128 @@ void FC_FUNC_(hyp_gpu_solve, HYP_GPU_SOLVE)(){
 
 /* --------------- RHS LOADING --------------- */
 
-void compute_poisson_load(){
-    // Compute RHS for each region then assemble 
-    // over regions
 
 
+
+__global__ void kernel_solid_poisson_load(
+        const int    nelem,                 // elements in the region
+        const int   *__restrict__ ibool5,   // (27, nelem) the ibool in 5gll ararys for the 3 node
+        const int   *__restrict__ ibool3,   // (27, nelem) ibool in 3gll 
+        const realw *__restrict__ rhojw,    // (27, nelem) rho detJ w
+        const realw *__restrict__ dxidx,    // (27, 3 d, 3 k, nelem) dxi_k/dx_d
+        const realw *__restrict__ displ,    // (3, nglob) elastic displacement
+        realw       *load                   // (0:neq1) global load, added into
+        ){
+
+    // Shared memory for the total threads in this block 
+    // 8 * 27 = 216 -- each point has 3 components (x,y,z)
+    __shared__ realw F[3][NELEM_IN_BLOCK][NGLL_INF3];
+
+    // Each block has 8 (ish) elements
+    const int  ielem8     = threadIdx.x / NGLL_INF3;              // elem_id out of 8
+    const int  igll       = threadIdx.x - ielem8 * NGLL_INF3;     // gll point 
+    const int  globelem   = blockIdx.x * NELEM_IN_BLOCK + ielem8; // global elem id
+
+    // Check thread is valid GLL 
+    const bool active = (globelem < nelem);
+
+    // Look for point in 27 x nelems array
+    const size_t ptin27Nelem = (size_t)globelem * NGLL_INF3 + igll;
+
+    // STEP 1: each thread computes a single abg 
+    // F_k^{abg} = (ρJw)^{abg} Σ_k (s_j^{abg}(∂Ξ_k/∂x_j)^{abg})
+    // stored in F[k][loc_element][abg]
+
+    // ---- Step 2: Each thread computes 
+    // load_(stn)  = 
+    // Σ_p  ℓ'_s(ξ_p)  F_1^{ptn} + ℓ'_t(η_p)  F_2^{spn} + ℓ'_n(ζ_p)  F_3^{stp} 
+    // Where p is a sum over NGLL_1D 
+
+
+    if (active){
+        // ρωJ at abg
+        const realw  pwJ     = rhojw[ptin27Nelem];
+
+        // point to start of dxidx in memory + 
+        // Each element stores 9 dxi_i/dx_j at 27 points so 
+        // point in memroy is start + ielmt*27*9 + igll
+        const realw *BigXi = dxidx + (size_t)globelem * 9 * NGLL_INF3 + igll;
+
+        // Load global displacement for this node using 5GLL ibool
+        const int    iglob = ibool5[ptin27Nelem];
+        const realw  sx    = displ[3*iglob    ];
+        const realw  sy    = displ[3*iglob + 1];
+        const realw  sz    = displ[3*iglob + 2];
+
+        #pragma unroll
+        // Get values for k = 1, 2, 3 
+        for (int k = 0; k < 3; k++){
+            F[k][ielem8][igll] = pwJ * (BigXi[(3*k    ) * NGLL_INF3] * sx
+                                      + BigXi[(3*k + 1) * NGLL_INF3] * sy
+                                      + BigXi[(3*k + 2) * NGLL_INF3] * sz );
+        }
+    }
+
+    __syncthreads();
+    if (!active) return;
+
+    // At this point we have computed 
+    // F_k^{abg} = (ρJw)^{abg} Σ_k (s_j^{abg}(∂Ξ_k/∂x_j)^{abg})
+
+    // Now compute load at stn
+    // Σ_p  ℓ'_s(ξ_p)  F_1^{ptn} + ℓ'_t(η_p)  F_2^{spn} + ℓ'_n(ζ_p)  F_3^{stp} 
+
+
+    // ---- Phase 2: load at this thread's node (stn) = ijk
+    const int s =  igll % NGLL_INF;
+    const int t = (igll / NGLL_INF) % NGLL_INF;
+    const int n =  igll / (NGLL_INF * NGLL_INF);
+
+    realw load_stn = 0.f;
+    #pragma unroll
+    for (int p = 0; p < NGLL_INF; p++){
+        load_stn += dlag3[s*NGLL_INF + p] * F[0][ielem8][p + NGLL_INF*t + NGLL_INF*NGLL_INF*n]
+                 +  dlag3[t*NGLL_INF + p] * F[1][ielem8][s + NGLL_INF*p + NGLL_INF*NGLL_INF*n]
+                 +  dlag3[n*NGLL_INF + p] * F[2][ielem8][s + NGLL_INF*t + NGLL_INF*NGLL_INF*p];
+    }
+
+    // gdof 0 is the node at infinity, which the CPU zeroes after assembly
+    const int ieq = ibool3[ptin27Nelem];
+    // -4 from -4piG non dim
+    if (ieq > 0) atomicAdd(&load[ieq], -4.f * load_stn);
 }
 
+
+
+// Wrapper for IC and CM 
+static void launch_solid_poisson_load(const siem_region *reg, const realw *displ){
+    if (!reg->has_load || reg->nelem == 0) return;
+    // Compute number of blocks needed to cover all elements
+    const int nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
+    kernel_solid_poisson_load<<<nblocks, LOAD_NTHREADS>>>(
+        reg->nelem,
+        reg->d_load_idispl.cuda, reg->d_load_igdof.cuda,
+        reg->RhoJW.cuda, reg->d_load_dxidx.cuda,
+        displ, Sglob.d_current_RHS1.cuda);
+}
+
+
+
+
+static void compute_poisson_load(void){
+    // Global level-1 load from all regions, as compute_poisson_load3 builds
+    // gravload1 (before MPI assembly). Uses the device displacement, which is
+    // at the predicted t+dt when SIEM_solve_poisson is called.
+    gpuMemset_realw(&Sglob.d_current_RHS1, Sglob.neq1p1, 0);
+
+    // -- Inner core (fictitious cube elements carry rhoJw = 0)
+    launch_solid_poisson_load(&Sglob.IC, Sglob.mp->d_displ_inner_core.cuda);
+
+    // -- Outer core
+    // TODO: fluid load (poisson_load_fluidNEW3FAST)
+
+    // -- Crust mantle
+    launch_solid_poisson_load(&Sglob.CM, Sglob.mp->d_displ_crust_mantle.cuda);
+
+    GPU_ERROR_CHECKING("compute_poisson_load");
+}
