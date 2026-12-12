@@ -202,6 +202,8 @@ end subroutine
 subroutine hyperbolic_prepare_gpu()
   implicit none 
   real(kind=CUSTOM_REAL) :: dummy_rhojw(1)
+  integer, allocatable :: ibool3_inf(:,:)
+  integer :: i_elmt, ier
 
   ! Global stuff
   call hyp_gpu_prepare_global(neq1, hyp_minv1)
@@ -240,6 +242,16 @@ subroutine hyperbolic_prepare_gpu()
                         xstore_trinfinite, ystore_trinfinite, zstore_trinfinite, &
                         nnode_trinf1, inode_elmt_trinf1, gdof_trinf1)
   endif 
+
+  ! Infinite elements: - send the infinite Kmat 
+  ! Create the ibool3 and then send the kmat 
+  allocate(ibool3_inf(NGLLCUBE_INF, NSPEC_INFINITE), stat=ier)
+  if (ier /= 0) stop 'Error allocating ibool3_inf in hyperbolic_prepare_gpu'
+  do i_elmt = 1, NSPEC_INFINITE
+    ibool3_inf(:,i_elmt) = gdof_inf1(inode_elmt_inf1(:,i_elmt))
+  enddo
+  call hyp_gpu_prepare_inf(nnode_inf1, NSPEC_INFINITE, ibool3_inf, storekmat_infinite1)
+  deallocate(ibool3_inf)
 
 end subroutine
 

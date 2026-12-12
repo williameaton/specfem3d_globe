@@ -59,6 +59,8 @@ typedef struct {
     gpu_int_mem   d_load_ibool3;   // (27, nelem) global level-1 equation
     gpu_realw_mem d_load_BigXi;    // (27, 3 d, 3 k, nelem) dxi_k/dx_d
 
+    // Made for Infinite elements only: stored stiffness storekmat_infinite1
+    gpu_realw_mem d_KmatINF;  // (27 i, 27 j, nelem) column-major
 } siem_region;
 
 
@@ -246,6 +248,29 @@ void FC_FUNC_(hyp_gpu_prepare_trinf, HYP_GPU_PREPARE_TRINF)
     const size_t npts = (size_t)NGLL_INF3 * reg->nelem;
     gpuCreateCopy_todevice_int  (&reg->d_load_ibool3,  h_ibool3,     npts);
     GPU_ERROR_CHECKING ("hyp_gpu_prepare_trinf");
+}
+
+
+// SETUP INFINITE ELEMENTS
+// Stiffness is already built on CPU as matrix (storekmat_infinite1) 
+// so, as on the CPU, K phi is a dense 27x27 matvec per element.
+extern EXTERN_LANG
+void FC_FUNC_(hyp_gpu_prepare_inf, HYP_GPU_PREPARE_INF)
+    (int   *nnode1,
+     int   *nelem,
+     int   *h_ibool3,     // (27, nelem) gdof_inf1(inode_elmt_inf1)
+     realw *h_kmat        // (27, 27, nelem) storekmat_infinite1
+    ){
+    TRACE("hyp_gpu_prepare_inf");
+    siem_region *reg = &Sglob.INF;
+    reg->nnode1 = *nnode1;
+    reg->nelem  = *nelem;
+    if (reg->nelem == 0) return;
+
+    const size_t npts = (size_t)NGLL_INF3 * reg->nelem;
+    gpuCreateCopy_todevice_int  (&reg->d_load_ibool3, h_ibool3, npts);
+    gpuCreateCopy_todevice_realw(&reg->d_KmatINF, h_kmat,NGLL_INF3 * npts);
+    GPU_ERROR_CHECKING ("hyp_gpu_prepare_inf");
 }
 
 
@@ -689,7 +714,55 @@ __global__ void kernel_Kphi_region(
 
 
 
-void compute_Kphi_region(const siem_region *reg, const realw *pgrav){
+__global__ void kernel_Kphi_inf(
+    const int                 nelem,
+    const int   *__restrict__ ibool3,   // (27, nelem) global level-1 equation
+    const realw *__restrict__ Kmat,     // (27 i, 27 j, nelem) column-major
+    const realw *__restrict__ scapot,   // (0:neq1) potential
+    realw       *Kphi                   // (0:neq1) global, added into
+    ){
+    // Infinite elements: Kphi_i += sum_j K_ij phi_j, one thread per
+    // (element, row i), 8 elements per block as in the other kernels
+    const int  ielem8   = threadIdx.x / NGLL_INF3;              // elem_id out of 8
+    const int  irow     = threadIdx.x - ielem8 * NGLL_INF3;     // row i of K
+    const int  globelem = blockIdx.x * NELEM_IN_BLOCK + ielem8; // global elem id
+    const bool active   = (globelem < nelem);
+    const size_t ptin27Nelem = (size_t)globelem * NGLL_INF3 + irow;
+
+    // Element's phi into shared memory (thread irow loads node irow)
+    __shared__ realw s_phi[NELEM_IN_BLOCK][NGLL_INF3];
+    if (active) s_phi[ielem8][irow] = scapot[ibool3[ptin27Nelem]];
+    __syncthreads();
+    if (!active) return;
+
+    // K(i,j,e) sits at e*27*27 + j*27 + i, so for each j the 27 row
+    // threads of an element read 27 contiguous values
+    const realw *Ke = Kmat + (size_t)globelem * NGLL_INF3 * NGLL_INF3 + irow;
+    realw Kphisum = 0.f;
+    #pragma unroll
+    for (int j = 0; j < NGLL_INF3; j++){
+        Kphisum += Ke[j * NGLL_INF3] * s_phi[ielem8][j];
+    }
+
+    // gdof 0 is the node at infinity: the CPU sets Kphi(0) = 0
+    const int ieq = ibool3[ptin27Nelem];
+    if (ieq > 0) atomicAdd(&Kphi[ieq], Kphisum);
+}
+
+
+static void compute_Kphi_inf(const siem_region *reg, const realw *pgrav){
+    // Launches the infinite-element K phi kernel
+    if (reg->nelem == 0) return;
+    const int nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
+    kernel_Kphi_inf<<<nblocks, LOAD_NTHREADS>>>(
+        reg->nelem,
+        reg->d_load_ibool3.cuda,
+        reg->d_KmatINF.cuda, pgrav,
+        Sglob.d_Kphi.cuda);
+}
+
+
+static void compute_Kphi_region(const siem_region *reg, const realw *pgrav){
     // Launches CUDA kernel for one Kphi region 
     if (reg->nelem == 0) return;
     const int nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
@@ -702,9 +775,10 @@ void compute_Kphi_region(const siem_region *reg, const realw *pgrav){
 }
 
 
- void compute_Kphi(){
+ static void compute_Kphi(){
     // Driver for the 5 regional kernels equivalent to compute_Kphi
-    
+    TRACE("compute_Kphi");
+
     // Reset to 0
     gpuMemset_realw(&Sglob.d_Kphi, Sglob.neq1p1, 0);
     // Run for each region 
@@ -712,5 +786,10 @@ void compute_Kphi_region(const siem_region *reg, const realw *pgrav){
     compute_Kphi_region(&Sglob.OC, Sglob.d_pgrav.cuda);
     compute_Kphi_region(&Sglob.CM, Sglob.d_pgrav.cuda);
     compute_Kphi_region(&Sglob.TRINF, Sglob.d_pgrav.cuda);
+
+    // Run the infinite Kmat explicitly
+    compute_Kphi_inf(&Sglob.INF,   Sglob.d_pgrav.cuda);
+
+    GPU_ERROR_CHECKING("compute_Kphi")
 }
 

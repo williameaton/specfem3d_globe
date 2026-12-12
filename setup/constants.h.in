@@ -1408,7 +1408,7 @@ logical, parameter :: FORCE_PREM_NEUTRAL_BUOYANCY = .false.
 ! Hyperbolic solver: 
 double precision, parameter :: HYPERBOLIC_Vg_FAC      = 30.0d0
 double precision, parameter :: HYPERBOLIC_CFL         = 0.7d0 
-double precision, parameter :: HYPERBOLIC_MIN_FREQ_HZ = 0.0001d0 ! 0.1 mHz 
+double precision, parameter :: HYPERBOLIC_MIN_FREQ_HZ = 0.0001d0 ! 0.01 mHz 
 integer,          parameter :: HYPERBOLIC_NPITERS     = 50 
 
 
