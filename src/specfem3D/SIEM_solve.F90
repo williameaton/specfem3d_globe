@@ -28,16 +28,16 @@
 
   subroutine SIEM_solve_poisson()
 
-  use specfem_par, only: SIMULATION_TYPE, POISSON_SOLVER, GPU_MODE, Mesh_pointer
+  use specfem_par, only: SIMULATION_TYPE, POISSON_SOLVER, GPU_MODE
   use constants, only: ISOLVER_HYPERBOLIC
-  use siem_hyperbolic, only: hyperbolic_solve
+  use siem_hyperbolic, only: hyperbolic_solve, hyperbolic_solve_gpu
 
   implicit none
   
   if (POISSON_SOLVER == ISOLVER_HYPERBOLIC) then
     ! only forward for now
       if(GPU_MODE)then 
-        call hyp_gpu_solve(Mesh_pointer)
+        call hyperbolic_solve_gpu()
       else 
         call hyperbolic_solve()
       endif

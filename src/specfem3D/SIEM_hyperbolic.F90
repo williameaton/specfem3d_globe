@@ -69,7 +69,7 @@ module siem_hyperbolic
         Kphi_oc, Kphi_cm, Kphi_trinf,  Kphi_inf
 
   ! Global K phi vector 
-  real(kind=CUSTOM_REAL), dimension(:), allocatable :: Kphi
+  real(kind=CUSTOM_REAL), dimension(:), allocatable :: Kphi, pgrav1_assembled
 
   ! 
   real(kind=CUSTOM_REAL), dimension(:,:,:,:,:), allocatable :: XiFac_ic,&
@@ -87,6 +87,35 @@ module siem_hyperbolic
   real(kind=CUSTOM_REAL) :: chi          ! damping factor
 
 contains 
+
+
+subroutine hyperbolic_solve_gpu()
+  ! Main Driver subroutine
+  ! Moved here because we need MPI calls so keep the iteration 
+  ! to F90
+  implicit none 
+
+  integer :: iter 
+
+  ! Calls C code 
+  call hyp_gpu_compute_load(Mesh_pointer)
+
+  do iter = 1, nhypiters ! use C index
+
+    call hyp_gpu_step(iter, pgrav1)
+
+    call scatter_and_assemble3(neq1, pgrav1, pgrav1_assembled)
+
+    call hyp_gpu_corrector(pgrav1_assembled)
+  enddo 
+
+  call hyp_gpu_postloop()
+end 
+
+
+
+
+
 
 subroutine hyperbolic_prepare()
     ! Prepare the hyperbolic SIEM routine
@@ -252,6 +281,8 @@ subroutine hyperbolic_prepare_gpu()
   enddo
   call hyp_gpu_prepare_inf(nnode_inf1, NSPEC_INFINITE, ibool3_inf, storekmat_infinite1)
   deallocate(ibool3_inf)
+
+  allocate(pgrav1_assembled(0:neq1))
 
 end subroutine
 
@@ -1170,6 +1201,9 @@ subroutine compute_Kphi_region(phi, xireg, nelem, nnode1, reg_gdof1, inode_elmt1
   enddo !nelem
 
 end subroutine
+
+
+
 
 
 

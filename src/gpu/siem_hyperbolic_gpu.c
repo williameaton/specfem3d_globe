@@ -61,6 +61,10 @@ typedef struct {
 
     // Made for Infinite elements only: stored stiffness storekmat_infinite1
     gpu_realw_mem d_KmatINF;  // (27 i, 27 j, nelem) column-major
+
+
+    // For cuda: 
+    int nblocks;
 } siem_region;
 
 
@@ -103,13 +107,22 @@ typedef struct {
     realw half_dt; 
     realw half_dt2; 
     realw r_nhypiters;  // real version for weighting
+    realw chi_half_dt; //
     int nhypiters; 
 } siem_scalars; 
+
+
+/*Kernel launches */
+typedef struct {
+    int threads; 
+    int blocks; 
+} siem_kernels; 
 
 
 // Initialise the structs
 static siem_global  Sglob = {0};
 static siem_scalars Sscal = {0};
+static siem_kernels Sknls = {0};
 
 
 // Needs to be below initialised sglob
@@ -126,8 +139,9 @@ static siem_region *region_from_id(int id) {
     exit_on_error("region_from_id: unknown region id");
     return NULL;
 }
-static void compute_poisson_load(void);
+
 static void compute_Kphi(void);
+static void compute_force(realw fraction);
 
 
 
@@ -170,6 +184,10 @@ void FC_FUNC_(hyp_gpu_prepare_global, HYP_GPU_PREPARE_GLOBAL)(
     gpuMemset_realw(&Sglob.d_current_RHS1, Sglob.neq1p1, 0);
     gpuMemset_realw(&Sglob.d_Kphi,         Sglob.neq1p1, 0);
 
+    // Setup some kernel stuff 
+    Sknls.threads = 256;
+    Sknls.blocks  = (Sglob.neq1p1 + Sknls.threads - 1) / Sknls.threads;
+    
     GPU_ERROR_CHECKING ("hyp_gpu_prepare_global");
 }
 
@@ -201,6 +219,7 @@ void FC_FUNC_(hyp_gpu_prepare_region, HYP_GPU_PREPARE_REGION)
                                     (size_t)NGLL_INF3 * reg->nelem);
     }
 
+    reg->nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
     GPU_ERROR_CHECKING ("hyp_gpu_prepare_region");
 }
 
@@ -267,6 +286,10 @@ void FC_FUNC_(hyp_gpu_prepare_inf, HYP_GPU_PREPARE_INF)
     reg->nelem  = *nelem;
     if (reg->nelem == 0) return;
 
+    // Doesnt get set for infinite region otherwise
+    reg->nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
+
+
     const size_t npts = (size_t)NGLL_INF3 * reg->nelem;
     gpuCreateCopy_todevice_int  (&reg->d_load_ibool3, h_ibool3, npts);
     gpuCreateCopy_todevice_realw(&reg->d_KmatINF, h_kmat,NGLL_INF3 * npts);
@@ -293,11 +316,15 @@ void FC_FUNC_(hyp_gpu_set_scalars, HYP_GPU_SET_SCALARS)
     Sscal.half_dt2    = Sscal.dt*Sscal.half_dt;
     Sscal.nhypiters   = *nhypiters;
     Sscal.r_nhypiters = (realw)(*nhypiters);
+    Sscal.chi_half_dt = 1.f + Sscal.chi*Sscal.half_dt;
 }
 
 
 
 /* --------------- SOLVER --------------- */
+
+
+
 
 
 
@@ -329,60 +356,124 @@ __global__ void kernel_hyp_predictor(
 }
 
 
-extern EXTERN_LANG
-void FC_FUNC_(hyp_gpu_solve, HYP_GPU_SOLVE)(long *Mesh_pointer_f){
-    // Solves for a elastic single timestep by iterating
-    // for hyperbolic system 
-    realw iter_frac;
-    int   iter;
-    const int threads = 256;
-    const int blocks  = (Sglob.neq1p1 + threads - 1) / threads;
 
-    TRACE("hyp_gpu_solve");
+// NEWMARK CORRECTOR KERNEL (CUDA)
+__global__ void kernel_hyp_corrector(
+    const int neq1p1, 
+    const realw dthalf, 
+    const realw chi,  // (1.f + chi*hyp_half_dt)
+    const realw chi_half_dt,  // (1.f + chi*hyp_half_dt)
+    realw *pgrav, 
+    realw *pgrav_vel, 
+    realw *pgrav_acc,
+    realw *pgrav_force,
+    realw *inv_mass
+    ){
+    // thread index
+    const int i = threadIdx.x + blockDim.x * (blockIdx.x + gridDim.x * blockIdx.y);
+    if (i >= neq1p1) return; // escape if not a valid id 
 
-    // SPECFEM mesh (device displacements); only set by prepare_GPU, which
-    // runs after hyperbolic_prepare, so it is taken here rather than at setup
-    Sglob.mp = (Mesh *) *Mesh_pointer_f;
-
-    // Compute the RHS load 
-    compute_poisson_load();
-
-    // Iterate the kernel 
-    for (iter = 0; iter < Sscal.nhypiters; iter++){
-        
-        // Weighting for the RHS 
-        iter_frac = (realw)(iter + 1)/Sscal.r_nhypiters;
-
-        // Newmark predictor 
-        kernel_hyp_predictor<<<blocks, threads>>>(
-            Sglob.neq1p1, Sscal.dt, 
-            Sscal.half_dt, Sscal.half_dt2, Sglob.d_pgrav.cuda, 
-            Sglob.d_pgrav_vel.cuda, Sglob.d_pgrav_acc.cuda);
-
-        // Now compute forces K phi 
-        compute_Kphi();
-
-        // Get acceleration using RHS load ramp 
-
-        // Scatter & assemble 
-
-
-        // Newmark corrector
+    // i = 0 is the nodes at infinity - set to 0 
+    if (i == 0){ 
+        pgrav[i]     = 0.0f;
+        pgrav_vel[i] = 0.0f;
+        pgrav_acc[i] = 0.0f;
+        return;
     }
 
+    // Standard elements of array 
+    realw tmp = ((pgrav_force[i] * inv_mass[i]) - chi * pgrav_vel[i])/chi_half_dt;
+    pgrav_acc[i]  =  tmp;
+    pgrav_vel[i] +=  dthalf * tmp;
 
-    // Store the RHS from this steo one by swapping the two buffers
-    // (pointers only). The old stored buffer becomes current and
-    // is zeroed by compute_poisson_load at the start of the next step.
+}
+
+
+
+
+
+
+
+void newmark_predictor(){
+        kernel_hyp_predictor<<<Sknls.blocks, Sknls.threads>>>(
+        Sglob.neq1p1, Sscal.dt, 
+        Sscal.half_dt, Sscal.half_dt2, Sglob.d_pgrav.cuda, 
+        Sglob.d_pgrav_vel.cuda, Sglob.d_pgrav_acc.cuda);
+}
+
+void newmark_corrector(){
+        kernel_hyp_corrector<<<Sknls.blocks, Sknls.threads>>>(
+            Sglob.neq1p1,
+            Sscal.half_dt,
+            Sscal.chi,  
+            Sscal.chi_half_dt,  
+            Sglob.d_pgrav.cuda,
+            Sglob.d_pgrav_vel.cuda, 
+            Sglob.d_pgrav_acc.cuda,
+            Sglob.d_Kphi.cuda,
+            Sglob.d_minv.cuda);
+}
+
+
+extern EXTERN_LANG
+void FC_FUNC_(hyp_gpu_step, HYP_GPU_STEP)(int *iter, realw *h_globvec){
+    // Solves for a elastic single timestep by iterating
+    // for hyperbolic system 
+
+    // Weighting for the RHS 
+    realw iter_frac = (realw)(*iter)/Sscal.r_nhypiters;
+
+    // Newmark predictor 
+    newmark_predictor();
+
+    // Get the forces
+    compute_Kphi();
+    compute_force(iter_frac);
+
+    gpuCopy_from_device_realw(&Sglob.d_Kphi, h_globvec, Sglob.neq1p1);
+
+    GPU_ERROR_CHECKING("hyp_gpu_step");
+}
+
+
+
+
+extern EXTERN_LANG
+void FC_FUNC_(hyp_gpu_corrector, HYP_GPU_CORRECTOR)(
+        realw *h_globvec){
+
+    // Send the MPI-assembled global force back to the device before 
+    // computing the acceleration and correction -- 
+    gpuCopy_todevice_realw(&Sglob.d_pgrav_acc, h_globvec, Sglob.neq1p1);
+
+    newmark_corrector();
+    GPU_ERROR_CHECKING("hyp_gpu_corrector");
+}
+
+
+extern EXTERN_LANG
+void FC_FUNC_(hyp_gpu_postloop, HYP_GPU_POSTLOOP)(){
+    // After all iterations we run these steps 
+    // (1) Store the RHS from for next step 
     {
         gpu_realw_mem tmp    = Sglob.d_stored_RHS1;
         Sglob.d_stored_RHS1  = Sglob.d_current_RHS1;
         Sglob.d_current_RHS1 = tmp;
     }
     
-    // Assemble pgrav globally to send back to elastic solver
+    // (2) Scatter it regionally and then interpolate 3 to 5 for global
+       allregions_3to5()
 
-    GPU_ERROR_CHECKING("hyp_gpu_solve");
+
+    GPU_ERROR_CHECKING("hyp_gpu_postloop");
+}
+
+
+
+void allregions_3to5(){
+
+
+    
 }
 
 
@@ -581,9 +672,7 @@ __global__ void kernel_fluid_poisson_load(
 // Wrapper for IC and CM 
 static void launch_solid_poisson_load(const siem_region *reg, const realw *displ){
     if (!reg->has_load || reg->nelem == 0) return;
-    // Compute number of blocks needed to cover all elements
-    const int nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
-    kernel_solid_poisson_load<<<nblocks, LOAD_NTHREADS>>>(
+    kernel_solid_poisson_load<<<reg->nblocks, LOAD_NTHREADS>>>(
         reg->nelem,
         reg->d_load_ibool5.cuda, reg->d_load_ibool3.cuda,
         reg->RhoJW.cuda, reg->d_load_BigXi.cuda,
@@ -592,10 +681,7 @@ static void launch_solid_poisson_load(const siem_region *reg, const realw *displ
 
 static void launch_fluid_poisson_load(const siem_region *reg, const realw *displ){
     if (!reg->has_load || reg->nelem == 0) return;
-
-    // Compute number of blocks needed to cover all elements
-    const int nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
-    kernel_fluid_poisson_load<<<nblocks, LOAD_NTHREADS>>>(
+    kernel_fluid_poisson_load<<<reg->nblocks, LOAD_NTHREADS>>>(
         reg->nelem,
         reg->d_load_ibool5.cuda, reg->d_load_ibool3.cuda,
         reg->RhoJW.cuda, reg->d_load_BigXi.cuda,
@@ -603,10 +689,18 @@ static void launch_fluid_poisson_load(const siem_region *reg, const realw *displ
 }
 
 
-static void compute_poisson_load(void){
+extern EXTERN_LANG
+void FC_FUNC_(hyp_gpu_compute_load, HYP_GPU_COMPUTE_LOAD)(long *Mesh_pointer_f){
     // Global level-1 load from all regions, as compute_poisson_load3 builds
     // gravload1 (before MPI assembly). Uses the device displacement, which is
     // at the predicted t+dt when SIEM_solve_poisson is called.
+    
+    
+    // SPECFEM mesh (device displacements); only set by prepare_GPU, which
+    // runs after hyperbolic_prepare, so it is taken here rather than at setup
+    Sglob.mp = (Mesh *) *Mesh_pointer_f;
+    
+    
     gpuMemset_realw(&Sglob.d_current_RHS1, Sglob.neq1p1, 0);
 
     // -- Inner core (fictitious cube elements carry rhoJw = 0)
@@ -624,7 +718,7 @@ static void compute_poisson_load(void){
 
 
 
-/// --------- K phi action  ---------
+/// ------------------ - K phi action  ----------------------------
 
 __global__ void kernel_Kphi_region(
     const int                 nelem, 
@@ -753,8 +847,7 @@ __global__ void kernel_Kphi_inf(
 static void compute_Kphi_inf(const siem_region *reg, const realw *pgrav){
     // Launches the infinite-element K phi kernel
     if (reg->nelem == 0) return;
-    const int nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
-    kernel_Kphi_inf<<<nblocks, LOAD_NTHREADS>>>(
+    kernel_Kphi_inf<<<reg->nblocks, LOAD_NTHREADS>>>(
         reg->nelem,
         reg->d_load_ibool3.cuda,
         reg->d_KmatINF.cuda, pgrav,
@@ -765,9 +858,7 @@ static void compute_Kphi_inf(const siem_region *reg, const realw *pgrav){
 static void compute_Kphi_region(const siem_region *reg, const realw *pgrav){
     // Launches CUDA kernel for one Kphi region 
     if (reg->nelem == 0) return;
-    const int nblocks = (reg->nelem + NELEM_IN_BLOCK - 1) / NELEM_IN_BLOCK;
-    // Launch kernel 
-    kernel_Kphi_region<<<nblocks, LOAD_NTHREADS>>>(
+    kernel_Kphi_region<<<reg->nblocks, LOAD_NTHREADS>>>(
         reg->nelem, 
         reg->d_load_ibool3.cuda,
         reg->XiFac.cuda, pgrav, 
@@ -787,9 +878,49 @@ static void compute_Kphi_region(const siem_region *reg, const realw *pgrav){
     compute_Kphi_region(&Sglob.CM, Sglob.d_pgrav.cuda);
     compute_Kphi_region(&Sglob.TRINF, Sglob.d_pgrav.cuda);
 
+    GPU_ERROR_CHECKING ("hyp_gpu_prepare_region");
+
     // Run the infinite Kmat explicitly
     compute_Kphi_inf(&Sglob.INF,   Sglob.d_pgrav.cuda);
 
     GPU_ERROR_CHECKING("compute_Kphi")
 }
+
+
+// --------------- COMPUTING ACCELERATION FROM RHS --------------------
+
+__global__ void kernel_compute_force(
+    const realw *__restrict__  rhs_old, 
+    const realw *__restrict__  rhs_new,
+          realw *  pgrav_acc,           // we use kpot to store this 
+          realw frac,
+    const realw cg2,
+    const int neq1p1
+    ){
+ 
+     // thread index
+    const int i = threadIdx.x + blockDim.x * (blockIdx.x + gridDim.x * blockIdx.y);
+    if (i >= neq1p1) return; // escape if not a valid id 
+    // i = 0 is the nodes at infinity - set to 0 
+    if (i == 0){ 
+        pgrav_acc[i] = 0.0f;
+        return;
+    }
+    // We are using pgrav_acc array which is actually Kphi like in CPU 
+    pgrav_acc[i] = cg2 * ((1.f - frac)*rhs_old[i] + frac*rhs_new[i] - 
+                    pgrav_acc[i]);
+}
+
+
+static void compute_force(realw fraction){
+    // Launches the computation of the acceleration
+    kernel_compute_force<<<Sknls.blocks, Sknls.threads>>>(
+        Sglob.d_stored_RHS1.cuda, 
+        Sglob.d_current_RHS1.cuda, 
+        Sglob.d_Kphi.cuda, 
+        fraction, 
+        Sscal.cg2,
+        Sglob.neq1p1);
+}
+
 
